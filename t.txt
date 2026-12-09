@@ -1,0 +1,39 @@
+Implement private, in-place photo editing in the existing shree-mukundam-capture repository. Build a working Node.js backend and use 
+Cloudinary for photo storage. This replaces the earlier Supabase proposal. Inspect the repository first and implement the feature 
+end to end.
+
+Stack and structure
+- Keep the existing React, TypeScript and Tailwind CSS frontend and its Stitch design.
+- Add a Node.js + Express backend in TypeScript. Use MongoDB for admin and photo metadata, and Cloudinary for image assets.
+- Follow the existing project structure and Prettier configuration. Put backend code in server/ if the repo has no backend convention.
+ Keep Cloudinary operations in one service and reuse one frontend photo editor across the website.
+
+Public website and admin login
+- Keep Home, Our Work, photo stories and Enquiry accessible without login. Keep login links out of public navigation.
+- Add a bookmarkable /studio/login route. Support email-based admin sign-in using a short-lived, 
+single-use link sent to an approved studio email. Make approved emails configurable on the server.
+ Return a generic response to login requests and rate-limit them.
+- After sign-in, return the admin to the website with Edit mode and Sign out controls.
+ Use an HTTP-only session cookie, secure in production. Enforce admin authorization on every photo-management endpoint.
+
+Cloudinary photo editing
+- In Edit mode, show Replace photo on the homepage hero, collection covers and gallery photos.
+ Let the admin select an image, preview desktop and mobile crops, edit alt text and choose Save or Cancel.
+- Preview the selected file locally.
+ On Save, upload it through the authenticated backend to Cloudinary using a unique public ID.
+  Validate the image type and file size on the server. Keep the Cloudinary API secret exclusively on the backend.
+- Store each website photo placement under a stable ID in MongoDB. Record its image source, Cloudinary public ID where applicable,
+ dimensions, alt text and crop position. Serve responsive image sizes from Cloudinary.
+- Update the selected placement only after the upload succeeds. Keep the previous image live if saving fails.
+ Handle failed database updates and concurrent edits so an upload cannot silently overwrite another admin’s change.
+  Only remove a superseded Cloudinary asset after confirming no other placement uses it.
+
+Migration and verification
+- Seed the current photo placements from existing portfolio data without changing the initial appearance.
+ Make the seed safe to rerun so it cannot overwrite photos the studio has already replaced.
+- Preserve the existing gallery filters, story links and WhatsApp enquiry flow.
+- Add .env.example with placeholders and document how to configure MongoDB, Cloudinary, admin emails and the email delivery provider.
+ Include commands to run the frontend and backend locally.
+- Run formatting, lint, TypeScript checks and the production build. Test anonymous browsing, unauthorized upload rejection,
+ admin photo replacement, failed-save recovery and persistence after refresh.
+  Report which checks passed and identify any live integration that still needs credentials.
