@@ -6,8 +6,16 @@ import { cloudinaryStorage } from './services/cloudinary.js';
 const env = process.env;
 const production = env.NODE_ENV === 'production';
 const origin = new URL(env.SITE_ORIGIN ?? 'http://localhost:5175').origin;
-if (production && !origin.startsWith('https://'))
-  throw new Error('Set SITE_ORIGIN to the public HTTPS origin in production.');
+const studioUrl =
+  env.STUDIO_ORIGIN || (production ? undefined : 'http://localhost:5181');
+const studioOrigin = studioUrl ? new URL(studioUrl).origin : undefined;
+if (
+  production &&
+  [origin, studioOrigin].some((value) => value && !value.startsWith('https://'))
+)
+  throw new Error(
+    'SITE_ORIGIN and STUDIO_ORIGIN must use HTTPS in production.',
+  );
 
 const approvedEmails = new Set(
   (env.STUDIO_ADMIN_EMAILS ?? '')
@@ -50,7 +58,7 @@ const storage =
 
 if (!storage || !smtp || !emailFrom || !approvedEmails.size) {
   console.warn(
-    'Studio editing requires Cloudinary credentials, SMTP settings and approved admin emails.',
+    'Portfolio photo editing uses Cloudinary, SMTP and approved portfolio admin emails. Studio Owner password sign-in works separately.',
   );
 }
 
@@ -62,6 +70,7 @@ const app = await createApp({
   db: client.db(env.MONGODB_DB ?? 'shree_mukundam'),
   auth: {
     origin,
+    studioOrigin,
     secure: production,
     approvedEmails,
     async sendLoginLink(email, link) {

@@ -1,4 +1,5 @@
 import { type Db } from 'mongodb';
+import type { WorkspaceDocument } from './workspaceRecords.js';
 import type { SavedPhoto } from './photoContract.js';
 
 type PhotoDocument = Omit<SavedPhoto, 'id'> & { _id: string };
@@ -8,10 +9,30 @@ interface Admin {
   lastSignIn: Date;
 }
 
+export interface WorkspaceAccount {
+  _id: string;
+  role: 'owner' | 'editor';
+  memberId?: string;
+  passwordHash: string;
+  revision: number;
+  createdAt: Date;
+}
+
+export interface WorkspaceSession {
+  _id: string;
+  email: string;
+  accountRevision: number;
+  role?: 'owner' | 'editor';
+  expiresAt: Date;
+}
+
 export function studioCollections(db: Db) {
   return {
     photos: db.collection<PhotoDocument>('photoPlacements'),
     admins: db.collection<Admin>('studioAdmins'),
+    workspaceData: db.collection<WorkspaceDocument>('workspaceData'),
+    workspaceAccounts: db.collection<WorkspaceAccount>('workspaceAccounts'),
+    workspaceSessions: db.collection<WorkspaceSession>('workspaceSessions'),
     links: db.collection<{ _id: string; email: string; expiresAt: Date }>(
       'studioLoginLinks',
     ),
@@ -28,9 +49,18 @@ export type StudioCollections = ReturnType<typeof studioCollections>;
 
 export async function ensureStudioIndexes(collections: StudioCollections) {
   await Promise.all([
-    ...[collections.links, collections.sessions, collections.limits].map(
-      (collection) =>
-        collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    ...[
+      collections.links,
+      collections.sessions,
+      collections.workspaceSessions,
+      collections.limits,
+    ].map((collection) =>
+      collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    ),
+    collections.workspaceSessions.createIndex({ email: 1 }),
+    collections.workspaceAccounts.createIndex(
+      { memberId: 1 },
+      { unique: true, sparse: true },
     ),
     collections.photos.createIndex({ publicId: 1 }, { sparse: true }),
   ]);

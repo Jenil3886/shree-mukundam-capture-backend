@@ -5,6 +5,8 @@ import type { Db } from 'mongodb';
 import { studioAuth, type AuthOptions } from './auth.js';
 import { ensureStudioIndexes, studioCollections } from './database.js';
 import { photoRoutes } from './photos.js';
+import { websiteEnquiries } from './websiteEnquiries.js';
+import { workspaceAuth } from './workspaceAuth.js';
 import { seedPhotoPlacements } from './seed.js';
 import type { PhotoStorage } from './services/cloudinary.js';
 
@@ -32,12 +34,16 @@ export async function createApp({
     res.vary('Origin');
     res.set('X-Content-Type-Options', 'nosniff');
 
-    if (origin === auth.origin) {
-      res.set('Access-Control-Allow-Origin', auth.origin);
+    const workspace = /^\/workspace(?:\/|$)/i.test(req.path);
+    const allowed =
+      origin !== undefined &&
+      (origin === auth.studioOrigin || (!workspace && origin === auth.origin));
+    if (allowed) {
+      res.set('Access-Control-Allow-Origin', origin);
       res.set('Access-Control-Allow-Credentials', 'true');
     }
     if (req.method === 'OPTIONS') {
-      if (origin !== auth.origin) {
+      if (!allowed) {
         res.status(403).end();
         return;
       }
@@ -46,11 +52,8 @@ export async function createApp({
       res.status(204).end();
       return;
     }
-    if (
-      req.method !== 'GET' &&
-      req.method !== 'HEAD' &&
-      origin !== auth.origin
-    ) {
+    const mutation = req.method !== 'GET' && req.method !== 'HEAD';
+    if (!allowed && (mutation || (workspace && origin !== undefined))) {
       res
         .status(403)
         .json({ message: 'This request must come from the studio website.' });
@@ -58,8 +61,23 @@ export async function createApp({
     }
     next();
   });
-  app.use('/api', express.json({ limit: '4kb' }), cookieParser());
+  const authJson = express.json({ limit: '4kb' });
+  const enquiryJson = express.json({ limit: '8kb' });
+  const commandJson = express.json({ limit: '128kb' });
+  app.use(
+    '/api',
+    (req, res, next) => {
+      if (/^\/workspace\/commands\/?$/i.test(req.path))
+        return commandJson(req, res, next);
+      if (/^\/enquiries\/?$/i.test(req.path))
+        return enquiryJson(req, res, next);
+      return authJson(req, res, next);
+    },
+    cookieParser(),
+  );
+  app.use('/api/enquiries', websiteEnquiries(collections, auth.origin));
   app.use('/api/studio', studio.router);
+  app.use('/api/workspace', workspaceAuth(collections, auth));
   app.use(
     '/api/photos',
     photoRoutes(collections.photos, studio.requireAdmin, storage),

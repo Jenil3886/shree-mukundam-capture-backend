@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { Router, type Request, type RequestHandler } from 'express';
-import { MongoServerError } from 'mongodb';
+import { withinLimit } from './authRateLimit.js';
 import type { StudioCollections } from './database.js';
 
 const minute = 60_000;
@@ -13,6 +13,7 @@ const validToken = (value: unknown): value is string =>
 
 export interface AuthOptions {
   origin: string;
+  studioOrigin?: string;
   secure: boolean;
   approvedEmails: ReadonlySet<string>;
   sendLoginLink(email: string, link: string): Promise<void>;
@@ -48,34 +49,7 @@ export function studioAuth(
       : undefined;
   }
 
-  async function withinLimit(key: string, max: number) {
-    const window = 15 * minute;
-    const bucket = Math.floor(Date.now() / window);
-    const id = hash(`${bucket}:${key}`);
-    const update = {
-      $inc: { count: 1 },
-      $setOnInsert: { expiresAt: new Date((bucket + 1) * window) },
-    };
-    try {
-      const result = await collections.limits.findOneAndUpdate(
-        { _id: id },
-        update,
-        { upsert: true, returnDocument: 'after' },
-      );
-      return !!result && result.count <= max;
-    } catch (error) {
-      if (!(error instanceof MongoServerError) || error.code !== 11000)
-        throw error;
-      const result = await collections.limits.findOneAndUpdate(
-        { _id: id },
-        update,
-        { returnDocument: 'after' },
-      );
-      return !!result && result.count <= max;
-    }
-  }
-
-  async function emailLink(email: string) {
+  async function emailLink(email: string, destination: string) {
     const token = issueToken();
     const key = hash(token);
     await collections.links.insertOne({
@@ -86,7 +60,7 @@ export function studioAuth(
     try {
       await options.sendLoginLink(
         email,
-        `${options.origin}/studio/login#token=${token}`,
+        `${destination}/studio/login#token=${token}`,
       );
     } catch {
       await collections.links.deleteOne({ _id: key });
@@ -105,13 +79,22 @@ export function studioAuth(
         : '';
     const ip = req.ip ?? 'unknown';
     if (
-      (await withinLimit(`login-ip:${ip}`, 10)) &&
+      (await withinLimit(collections.limits, `login-ip:${ip}`, 10)) &&
       email.length <= 254 &&
       /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
     ) {
-      const canSend = await withinLimit(`login-email:${email}`, 3);
+      const canSend = await withinLimit(
+        collections.limits,
+        `login-email:${email}`,
+        3,
+      );
       if (canSend && options.approvedEmails.has(email)) {
-        void emailLink(email).catch(() =>
+        const origin = req.get('Origin');
+        const destination =
+          options.studioOrigin && origin === options.studioOrigin
+            ? options.studioOrigin
+            : options.origin;
+        void emailLink(email, destination).catch(() =>
           console.error('Studio sign-in email could not be delivered.'),
         );
       }
@@ -123,7 +106,13 @@ export function studioAuth(
   });
 
   router.post('/verify', async (req, res) => {
-    if (!(await withinLimit(`verify-ip:${req.ip ?? 'unknown'}`, 30))) {
+    if (
+      !(await withinLimit(
+        collections.limits,
+        `verify-ip:${req.ip ?? 'unknown'}`,
+        30,
+      ))
+    ) {
       res
         .status(429)
         .json({ message: 'Too many attempts. Please try again later.' });

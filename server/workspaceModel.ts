@@ -1,0 +1,248 @@
+export type DeliverableSelection = {
+  id: string;
+  kind:
+    | 'Highlight Film'
+    | 'Full Video'
+    | 'Short Video'
+    | 'Reels'
+    | 'Edited Photos'
+    | 'Photo Album'
+    | 'Custom';
+  quantity?: string;
+  duration?: string;
+  photoCount?: string;
+  size?: string;
+  pages?: string;
+  name?: string;
+};
+export type Client = {
+  id: string;
+  name: string;
+  phone: string;
+  couple: string;
+  address: string;
+};
+export type Shoot = {
+  id: string;
+  name: string;
+  date: string;
+  start: string;
+  end: string;
+  endDate?: string;
+  venue: string;
+  coverage: string[];
+  crew: string[];
+  clientId: string;
+};
+export type Lead = {
+  id: string;
+  clientId: string;
+  source: string;
+  request: string;
+  city?: string;
+  followup: string;
+  followupNote?: string;
+  estimateId?: string;
+  shoot?: {
+    category: string;
+    city: string;
+    date: string;
+    story?: string;
+    requirements: string;
+  };
+};
+export type Quote = {
+  id: string;
+  clientId: string;
+  versions: QuoteVersion[];
+  number?: string;
+  accepted?: number;
+  bookingId?: string;
+};
+export type QuoteVersion = {
+  number: number;
+  events: Shoot[];
+  deliverables: string[];
+  deliverableSelections?: DeliverableSelection[];
+  price: number;
+  extras: number;
+  discount: number;
+  terms: string;
+  change: string;
+  date: string;
+};
+export type Milestone = { id: string; label: string; amount: number };
+export type Delivery = {
+  id: string;
+  name: string;
+  owner: string;
+  due: string;
+  selected: number;
+  stage:
+    | 'In editing'
+    | 'Selections ready'
+    | 'Design sent'
+    | 'Approved'
+    | 'Printing'
+    | 'Delivered';
+};
+export type Booking = {
+  id: string;
+  clientId: string;
+  estimateId: string;
+  version: number;
+  total: number;
+  events: Shoot[];
+  deliverables: Delivery[];
+  milestones: Milestone[];
+  status: 'Confirmed' | 'Cancelled' | 'Completed';
+  activity: string[];
+  orderId: string;
+  date: string;
+};
+export type Payment = {
+  id: string;
+  bookingId: string;
+  milestoneId: string;
+  amount: number;
+  date: string;
+  mode: string;
+  note: string;
+  kind: 'Payment' | 'Correction' | 'Refund';
+  receiptId: string;
+};
+export type Expense = {
+  id: string;
+  bookingId: string;
+  vendor: string;
+  category: string;
+  total: number;
+  transactions: { date: string; amount: number }[];
+  date: string;
+};
+export type Settings = {
+  name: string;
+  contacts: string;
+  email: string;
+  address: string;
+  terms: string;
+  estimatePrefix: string;
+  orderPrefix: string;
+  receiptPrefix: string;
+  billPrefix: string;
+  packages: {
+    id: string;
+    name: string;
+    price: number;
+    deliverableSelections?: DeliverableSelection[];
+  }[];
+  team: { id: string; name: string; role: string }[];
+};
+export type DocumentRecord = {
+  id: string;
+  number: string;
+  templateVersion?: number;
+  kind:
+    | 'Estimate / Quotation'
+    | 'Booking Order Form'
+    | 'Final Bill'
+    | 'Payment Receipt';
+  client: Client;
+  studio: Settings;
+  date: string;
+  events: Shoot[];
+  deliverables: string[];
+  total: number;
+  received: number;
+  transaction?: Pick<Payment, 'amount' | 'mode' | 'kind' | 'note'>;
+  rows: {
+    label: string;
+    value: number;
+    agreed?: number;
+    receiptNumber?: string;
+    date?: string;
+    method?: string;
+  }[];
+  note: string;
+  terms?: string;
+  estimateId?: string;
+  bookingId?: string;
+};
+export type StudioData = {
+  clients: Client[];
+  leads: Lead[];
+  quotes: Quote[];
+  bookings: Booking[];
+  shoots: Shoot[];
+  payments: Payment[];
+  expenses: Expense[];
+  documents: DocumentRecord[];
+  settings: Settings;
+};
+export const money = (amount: number) =>
+  new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: amount % 1 ? 2 : 0,
+  }).format(amount);
+export const uid = () => crypto.randomUUID();
+export const today = () => new Date().toLocaleDateString('en-CA');
+export const toPaise = (amount: number) => Math.round(amount * 100);
+const sumMoney = (values: number[]) =>
+  values.reduce((total, value) => total + toPaise(value), 0) / 100;
+export const quoteTotal = (v: QuoteVersion) =>
+  sumMoney([v.price, v.extras, -v.discount]);
+export const netReceived = (data: StudioData, id: string) =>
+  sumMoney(
+    data.payments.filter((p) => p.bookingId === id).map((p) => p.amount),
+  );
+export const expensesPaid = (expense: Expense) =>
+  sumMoney(expense.transactions.map((p) => p.amount));
+export const expensesFor = (data: StudioData, id: string) =>
+  sumMoney(data.expenses.filter((e) => e.bookingId === id).map((e) => e.total));
+export const outstanding = (data: StudioData, booking: Booking) =>
+  booking.status === 'Cancelled'
+    ? 0
+    : sumMoney([booking.total, -netReceived(data, booking.id)]);
+export const onMilestone = (data: StudioData, bookingId: string, id: string) =>
+  sumMoney(
+    data.payments
+      .filter((p) => p.bookingId === bookingId && p.milestoneId === id)
+      .map((p) => p.amount),
+  );
+export const dateLabel = (date: string) =>
+  date
+    ? new Intl.DateTimeFormat('en-IN', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(new Date(date + 'T00:00:00Z'))
+    : 'TBC';
+export const allShoots = (data: StudioData) => [
+  ...data.shoots,
+  ...data.bookings
+    .filter((b) => b.status !== 'Cancelled')
+    .flatMap((b) => b.events),
+];
+export const overlap = (a: Shoot, b: Shoot) =>
+  a.id !== b.id &&
+  !!a.date &&
+  !!b.date &&
+  !!(a.start && a.end && b.start && b.end) &&
+  a.date + a.start < (b.endDate || b.date) + b.end &&
+  b.date + b.start < (a.endDate || a.date) + a.end &&
+  a.crew.some((name) => b.crew.includes(name));
+export const emptySettings: Settings = {
+  name: 'Shree Mukundam Capture',
+  contacts: 'Darshan Gajera: +91 99041 13173 · Prince Gajera: +91 83479 97413',
+  email: 'shreemukundamcapture@gmail.com',
+  address: '',
+  terms: '',
+  estimatePrefix: 'EST-',
+  orderPrefix: 'ORD-',
+  receiptPrefix: 'RCP-',
+  billPrefix: 'INV-',
+  packages: [],
+  team: [],
+};

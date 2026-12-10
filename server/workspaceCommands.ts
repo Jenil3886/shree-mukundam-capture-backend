@@ -1,0 +1,764 @@
+import { deliverableSummaries } from './deliverables.js';
+import { z } from 'zod';
+import {
+  acceptQuote,
+  issue,
+  nextDocumentNumber,
+  recordPayment,
+} from './workspaceActions.js';
+import {
+  allShoots,
+  dateLabel,
+  expensesPaid,
+  netReceived,
+  outstanding,
+  overlap,
+  quoteTotal,
+  today,
+  uid,
+  type Booking,
+  type Client,
+  type Shoot,
+  type StudioData,
+} from './workspaceModel.js';
+
+const id = z.uuid();
+const short = z.string().trim().max(300);
+const required = short.min(1);
+const notes = z.string().trim().max(5000);
+const date = z.iso.date();
+const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
+const money = z
+  .number()
+  .finite()
+  .min(-1e8)
+  .max(1e8)
+  .refine(
+    (n) => Math.abs(n * 100 - Math.round(n * 100)) < 0.00001,
+    'Use up to two decimal places',
+  );
+const positive = money.refine((n) => n > 0);
+const nonnegative = money.refine((n) => n >= 0);
+const stages = [
+  'In editing',
+  'Selections ready',
+  'Design sent',
+  'Approved',
+  'Printing',
+  'Delivered',
+] as const;
+const client = z.object({
+  name: required,
+  phone: short,
+  couple: short,
+  address: notes,
+});
+const timing = z.object({
+  date: z.union([date, z.literal('')]),
+  start: z.union([time, z.literal('')]),
+  end: z.union([time, z.literal('')]),
+  endDate: z.union([date, z.literal('')]).optional(),
+  venue: short,
+});
+const coverage = z
+  .array(z.enum(['Photography', 'Video', 'Drone']))
+  .min(1)
+  .max(3);
+const event = timing.extend({ name: required, coverage });
+const deliverableSelections = z
+  .array(
+    z.object({
+      id,
+      kind: z.enum([
+        'Highlight Film',
+        'Full Video',
+        'Short Video',
+        'Reels',
+        'Edited Photos',
+        'Photo Album',
+        'Custom',
+      ]),
+      quantity: short.optional(),
+      duration: short.optional(),
+      photoCount: short.optional(),
+      size: short.optional(),
+      pages: short.optional(),
+      name: short.optional(),
+    }),
+  )
+  .max(50)
+  .transform((items) =>
+    items.filter((item) => item.kind !== 'Custom' || item.name?.trim()),
+  )
+  .refine(
+    (items) =>
+      new Set(items.map((item) => item.id)).size === items.length &&
+      new Set(
+        items.filter((item) => item.kind !== 'Custom').map((item) => item.kind),
+      ).size === items.filter((item) => item.kind !== 'Custom').length,
+    'Duplicate deliverables are not allowed.',
+  );
+const version = z.object({
+  events: z.array(event).min(1).max(100),
+  deliverables: z.array(required).max(50),
+  deliverableSelections: deliverableSelections.optional(),
+  price: nonnegative,
+  extras: nonnegative,
+  discount: nonnegative,
+  terms: notes,
+  change: notes,
+});
+const settings = z.object({
+  name: required,
+  contacts: notes,
+  email: z.union([z.email(), z.literal('')]),
+  address: notes,
+  terms: notes,
+  estimatePrefix: short.min(1).max(32),
+  orderPrefix: short.min(1).max(32),
+  receiptPrefix: short.min(1).max(32),
+  billPrefix: short.min(1).max(32),
+  packages: z
+    .array(
+      z.object({
+        id,
+        name: required,
+        price: nonnegative,
+        deliverableSelections: deliverableSelections.optional(),
+      }),
+    )
+    .max(100),
+  team: z
+    .array(
+      z.object({
+        id,
+        name: required,
+        role: z.enum(['Owner', 'Editor', 'Freelancer']),
+      }),
+    )
+    .max(100),
+});
+export const commandSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('client.create'), client }),
+  z.object({
+    type: z.literal('lead.create'),
+    client: client.optional(),
+    clientId: id.optional(),
+    source: z.enum(['WhatsApp', 'Phone', 'Walk-in']),
+    request: required,
+    city: short.optional(),
+    followup: date,
+  }),
+  z.object({
+    type: z.literal('lead.followup'),
+    id,
+    followup: date,
+    note: notes,
+  }),
+  z.object({
+    type: z.literal('quote.save'),
+    id: id.optional(),
+    clientId: id.optional(),
+    leadId: id.optional(),
+    client,
+    version,
+  }),
+  z.object({
+    type: z.literal('quote.accept'),
+    id,
+    version: z.number().int().positive(),
+    milestoneLabels: z.array(required).length(3).optional(),
+  }),
+  z.object({
+    type: z.literal('quote.issue'),
+    id,
+    version: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('booking.change'),
+    id,
+    reason: required,
+    change: z.discriminatedUnion('kind', [
+      timing.extend({ kind: z.literal('schedule'), eventId: id }),
+      z.object({ kind: z.literal('coverage'), eventId: id, coverage }),
+      z.object({ kind: z.literal('cancel') }),
+    ]),
+  }),
+  z.object({ type: z.literal('booking.complete'), id }),
+  z.object({ type: z.literal('shoot.create'), clientId: id, event }),
+  z.object({
+    type: z.literal('shoot.crew'),
+    id,
+    crew: z.array(required).max(100),
+  }),
+  z.object({
+    type: z.literal('delivery.update'),
+    bookingId: id,
+    id,
+    owner: short,
+    due: z.union([date, z.literal('')]),
+    selected: z.number().int().min(0).max(100000),
+    stage: z.enum(stages),
+  }),
+  z.object({
+    type: z.literal('payment.record'),
+    bookingId: id,
+    milestoneId: z.enum(['advance', 'event', 'delivery']),
+    amount: money,
+    date,
+    mode: z.enum(['UPI', 'Bank Transfer', 'Cash', 'Card']),
+    note: notes,
+    kind: z.enum(['Payment', 'Correction', 'Refund']),
+  }),
+  z.object({
+    type: z.literal('expense.create'),
+    bookingId: z.union([id, z.literal('')]),
+    vendor: required,
+    category: required,
+    total: positive,
+    date,
+  }),
+  z.object({ type: z.literal('expense.pay'), id, amount: positive, date }),
+  z.object({ type: z.literal('bill.issue'), id }),
+  z.object({ type: z.literal('settings.save'), settings }),
+]);
+export type WorkspaceCommand = z.infer<typeof commandSchema>;
+export type Actor = { role: 'owner' } | { role: 'editor'; memberId: string };
+export type CommandResult = { id?: string; clientId?: string };
+
+export class WorkspaceError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function reject(message: string): never {
+  throw new WorkspaceError(422, message);
+}
+function existing<T>(value: T | undefined, message: string): T {
+  if (!value) throw new WorkspaceError(404, message);
+  return value;
+}
+
+function bookingFor(data: StudioData, id: string) {
+  return existing(
+    data.bookings.find((b) => b.id === id),
+    'Booking not found.',
+  );
+}
+function clientFor(data: StudioData, id: string) {
+  return existing(
+    data.clients.find((c) => c.id === id),
+    'Client not found.',
+  );
+}
+
+function timingCheck(
+  shoot: Pick<Shoot, 'date' | 'start' | 'end' | 'endDate'>,
+  requireSchedule = false,
+) {
+  if (requireSchedule && !(shoot.date && shoot.start && shoot.end))
+    reject(
+      'Set a date, start time and end time for every event before confirming the booking.',
+    );
+  if (shoot.endDate && (!shoot.date || shoot.endDate < shoot.date))
+    reject('Choose an end date on or after the event date.');
+  if (
+    (!shoot.endDate || shoot.endDate === shoot.date) &&
+    shoot.start &&
+    shoot.end &&
+    shoot.start >= shoot.end
+  )
+    reject('Choose an end time after the start time, or set a later end date.');
+}
+
+function checkCrew(data: StudioData, next: Shoot) {
+  const conflict = allShoots(data).find((event) => overlap(event, next));
+  if (conflict)
+    reject(
+      `Crew conflict with ${conflict.name} on ${dateLabel(conflict.date)}. Choose available crew or change the schedule.`,
+    );
+}
+
+function editBooking(b: Booking) {
+  if (b.status !== 'Confirmed')
+    reject('Only confirmed bookings can be changed.');
+}
+
+function issueBill(data: StudioData, b: Booking) {
+  if (b.status === 'Cancelled')
+    reject('A cancelled booking cannot issue a final bill.');
+  const paid = netReceived(data, b.id);
+  const doc = issue(data, {
+    kind: 'Final Bill',
+    client: clientFor(data, b.clientId),
+    date: today(),
+    events: b.events,
+    deliverables: b.deliverables.map((d) => d.name),
+    total: b.total,
+    received: paid,
+    rows: data.payments
+      .filter((p) => p.bookingId === b.id)
+      .map((p) => ({
+        label: p.kind,
+        value: p.amount,
+        receiptNumber: data.documents.find((doc) => doc.id === p.receiptId)
+          ?.number,
+        date: p.date,
+        method: p.mode,
+      })),
+    note: outstanding(data, b) === 0 ? 'Paid in full' : 'Balance due',
+    bookingId: b.id,
+    estimateId: b.estimateId,
+  });
+  data.documents.push(doc);
+  b.activity.push('Final bill issued · ' + doc.number);
+  return { id: doc.id };
+}
+
+export function applyCommand(
+  data: StudioData,
+  command: WorkspaceCommand,
+  actor: Actor,
+): { data: StudioData; result: CommandResult } {
+  const next = structuredClone(data);
+  if (actor.role === 'editor' && command.type !== 'delivery.update')
+    throw new WorkspaceError(
+      403,
+      'Editors can only update their assigned deliveries.',
+    );
+  function apply(): CommandResult {
+    switch (command.type) {
+      case 'client.create': {
+        const record = { id: uid(), ...command.client };
+        next.clients.push(record);
+        return { id: record.id };
+      }
+      case 'lead.create': {
+        let clientId = command.clientId;
+        if (clientId) clientFor(next, clientId);
+        else {
+          if (!command.client) reject('Choose or enter a client.');
+          const record = { id: uid(), ...command.client };
+          next.clients.push(record);
+          clientId = record.id;
+        }
+        const record = {
+          id: uid(),
+          clientId,
+          source: command.source,
+          request: command.request,
+          city: command.city,
+          followup: command.followup,
+        };
+        next.leads.push(record);
+        return { id: record.id, clientId };
+      }
+      case 'lead.followup': {
+        const lead = existing(
+          next.leads.find((l) => l.id === command.id),
+          'Enquiry not found.',
+        );
+        lead.followup = command.followup;
+        lead.followupNote = command.note;
+        return { id: lead.id };
+      }
+      case 'quote.save': {
+        const q = command.id
+          ? existing(
+              next.quotes.find((q) => q.id === command.id),
+              'Estimate not found.',
+            )
+          : undefined;
+        if (q?.bookingId) reject('An accepted estimate is locked.');
+        const lead = command.leadId
+          ? existing(
+              next.leads.find((l) => l.id === command.leadId),
+              'Enquiry not found.',
+            )
+          : undefined;
+        if (lead?.estimateId && lead.estimateId !== q?.id)
+          reject('This enquiry already has an estimate.');
+        if (lead && command.clientId && lead.clientId !== command.clientId)
+          reject('Use the client linked to this enquiry.');
+        const clientId =
+          q?.clientId ?? lead?.clientId ?? command.clientId ?? uid();
+        const c: Client = { id: clientId, ...command.client };
+        if (q || lead || command.clientId) clientFor(next, clientId);
+        next.clients = [...next.clients.filter((x) => x.id !== clientId), c];
+        const v = {
+          ...command.version,
+          deliverables: command.version.deliverableSelections
+            ? deliverableSummaries(command.version.deliverableSelections)
+            : command.version.deliverables,
+          number: (q?.versions.at(-1)?.number ?? 0) + 1,
+          date: today(),
+          events: command.version.events.map((e) => ({
+            ...e,
+            id: uid(),
+            clientId,
+            crew: [],
+          })),
+        };
+        v.events.forEach((event) => timingCheck(event));
+        if (quoteTotal(v) < 0)
+          reject('Discount cannot exceed the price and extras.');
+        if (q && !v.change) reject('Explain what changed in this revision.');
+        const quote = q ?? {
+          id: uid(),
+          clientId,
+          versions: [],
+          number: nextDocumentNumber(next, 'Estimate / Quotation'),
+        };
+        quote.versions.push(v);
+        if (!q) next.quotes.push(quote);
+        if (lead) lead.estimateId = quote.id;
+        return { id: quote.id };
+      }
+      case 'quote.accept': {
+        const quote = existing(
+          next.quotes.find((q) => q.id === command.id),
+          'Estimate not found.',
+        );
+        if (quote.bookingId) {
+          if (quote.accepted !== command.version)
+            reject('A different version has already been accepted.');
+          return { id: quote.bookingId };
+        }
+        const version = existing(
+          quote.versions.find((item) => item.number === command.version),
+          'Choose a valid estimate version to accept.',
+        );
+        version.events.forEach((event) => timingCheck(event, true));
+        const albumIncluded = version.deliverables.some((item) =>
+          /album/i.test(item),
+        );
+        const albumMilestone =
+          command.milestoneLabels?.some((label) => /album/i.test(label)) ??
+          albumIncluded;
+        if (albumIncluded !== albumMilestone)
+          reject(
+            albumIncluded
+              ? 'Add an album-specific payment milestone or remove album wording from the accepted package.'
+              : 'An album payment milestone is inconsistent because this accepted package has no album. Edit the milestone label before issuing the order form.',
+          );
+        const accepted = acceptQuote(
+          next,
+          quote,
+          command.version,
+          command.milestoneLabels,
+        );
+        if (!accepted) reject('Choose a valid estimate version to accept.');
+        Object.assign(next, accepted.next);
+        return { id: accepted.booking.id };
+      }
+      case 'quote.issue': {
+        const quote = existing(
+          next.quotes.find((q) => q.id === command.id),
+          'Estimate not found.',
+        );
+        const v = existing(
+          quote.versions.find((v) => v.number === command.version),
+          'Estimate version not found.',
+        );
+        const prefix = `Version ${v.number} · `;
+        const snapshot = next.documents.find(
+          (d) =>
+            d.kind === 'Estimate / Quotation' &&
+            d.estimateId === quote.id &&
+            d.note.startsWith(prefix),
+        );
+        if (snapshot) return { id: snapshot.id };
+        const doc = issue(
+          next,
+          {
+            kind: 'Estimate / Quotation',
+            client: clientFor(next, quote.clientId),
+            date: v.date,
+            events: v.events,
+            deliverables: v.deliverables,
+            total: quoteTotal(v),
+            received: 0,
+            rows: [
+              { label: 'Package', value: v.price },
+              { label: 'Extras', value: v.extras },
+              { label: 'Discount', value: -v.discount },
+            ],
+            note: prefix + v.terms,
+            terms: v.terms,
+            estimateId: quote.id,
+          },
+          quote.number,
+        );
+        next.documents.push(doc);
+        return { id: doc.id };
+      }
+      case 'booking.change': {
+        const booking = bookingFor(next, command.id);
+        editBooking(booking);
+        const change = command.change;
+        if (change.kind === 'cancel') booking.status = 'Cancelled';
+        else {
+          const event = existing(
+            booking.events.find((e) => e.id === change.eventId),
+            'Booking event not found.',
+          );
+          if (change.kind === 'schedule') {
+            const updated = {
+              ...event,
+              date: change.date,
+              start: change.start,
+              end: change.end,
+              endDate: change.endDate || undefined,
+              venue: change.venue,
+            };
+            timingCheck(updated, true);
+            checkCrew(next, updated);
+            Object.assign(event, updated);
+          } else event.coverage = [...new Set(change.coverage)];
+        }
+        booking.activity.push(
+          `${{ schedule: 'Reschedule', coverage: 'Revise coverage', cancel: 'Cancel booking' }[change.kind]} · ${command.reason} · ${dateLabel(today())}`,
+        );
+        return { id: booking.id };
+      }
+      case 'booking.complete': {
+        const b = bookingFor(next, command.id);
+        editBooking(b);
+        if (
+          !b.deliverables.length ||
+          b.deliverables.some((d) => d.stage !== 'Delivered')
+        )
+          reject(
+            'Mark all deliverables delivered before completing this booking.',
+          );
+        b.status = 'Completed';
+        b.activity.push('Booking completed');
+        return { id: b.id };
+      }
+      case 'shoot.create': {
+        clientFor(next, command.clientId);
+        const shoot = {
+          ...command.event,
+          clientId: command.clientId,
+          id: uid(),
+          crew: [],
+        };
+        timingCheck(shoot);
+        if (!shoot.date || !shoot.start || !shoot.end)
+          reject('Set a date and times to add a shoot to the calendar.');
+        next.shoots.push(shoot);
+        return { id: shoot.id };
+      }
+      case 'shoot.crew': {
+        const shoot = existing(
+          allShoots(next).find((s) => s.id === command.id),
+          'Shoot not found.',
+        );
+        if (
+          command.crew.some(
+            (name) => !next.settings.team.some((t) => t.name === name),
+          )
+        )
+          reject('Choose crew members from Studio Settings.');
+        const crew = [...new Set(command.crew)];
+        checkCrew(next, { ...shoot, crew });
+        shoot.crew = crew;
+        next.bookings
+          .find((b) => b.events.some((e) => e.id === shoot.id))
+          ?.activity.push('Crew updated · ' + shoot.name);
+        return { id: shoot.id };
+      }
+      case 'delivery.update': {
+        const b = bookingFor(next, command.bookingId);
+        editBooking(b);
+        const item = existing(
+          b.deliverables.find((d) => d.id === command.id),
+          'Delivery item not found.',
+        );
+        if (actor.role === 'editor') {
+          const member = next.settings.team.find(
+            (m) => m.id === actor.memberId && m.role === 'Editor',
+          );
+          if (
+            !member ||
+            item.owner !== member.name ||
+            command.owner !== item.owner ||
+            command.due !== item.due ||
+            ['Approved', 'Printing', 'Delivered'].includes(command.stage) ||
+            ['Approved', 'Printing', 'Delivered'].includes(item.stage)
+          )
+            throw new WorkspaceError(
+              403,
+              'Editors may submit selections and designs for their own assignments. The Owner confirms approval, printing and delivery.',
+            );
+        }
+        if (
+          command.owner &&
+          !next.settings.team.some((t) => t.name === command.owner)
+        )
+          reject('Choose an owner from the Studio team.');
+        const step = stages.indexOf(command.stage) - stages.indexOf(item.stage);
+        if (step < 0 || step > 1)
+          reject('Advance through delivery stages one at a time.');
+        if (command.stage !== 'In editing' && command.selected < 1)
+          reject('Record at least one selection.');
+        Object.assign(item, {
+          owner: command.owner,
+          due: command.due,
+          selected: command.selected,
+          stage: command.stage,
+        });
+        b.activity.push(item.name + ' · ' + item.stage);
+        return { id: item.id };
+      }
+      case 'payment.record': {
+        const b = bookingFor(next, command.bookingId);
+        if (
+          (command.kind === 'Refund' && command.amount >= 0) ||
+          (command.kind === 'Payment' && command.amount <= 0) ||
+          (command.kind !== 'Payment' && !command.note)
+        )
+          reject(
+            'Enter a valid amount and a reason for a correction or refund.',
+          );
+        const tx = recordPayment(next, b, {
+          milestoneId: command.milestoneId,
+          amount: command.amount,
+          date: command.date,
+          mode: command.mode,
+          note: command.note,
+          kind: command.kind,
+        });
+        if (!tx)
+          reject(
+            'Amount must be within the milestone’s remaining or previously received amount.',
+          );
+        Object.assign(next, tx.next);
+        return { id: tx.receipt.id };
+      }
+      case 'expense.create': {
+        if (command.bookingId) bookingFor(next, command.bookingId);
+        const expense = {
+          id: uid(),
+          bookingId: command.bookingId,
+          vendor: command.vendor,
+          category: command.category,
+          total: command.total,
+          transactions: [],
+          date: command.date,
+        };
+        next.expenses.push(expense);
+        return { id: expense.id };
+      }
+      case 'expense.pay': {
+        const expense = existing(
+          next.expenses.find((e) => e.id === command.id),
+          'Expense not found.',
+        );
+        if (
+          Math.round((expensesPaid(expense) + command.amount) * 100) >
+          Math.round(expense.total * 100)
+        )
+          reject('Amount exceeds the vendor balance.');
+        expense.transactions.push({
+          date: command.date,
+          amount: command.amount,
+        });
+        return { id: expense.id };
+      }
+      case 'bill.issue':
+        return issueBill(next, bookingFor(next, command.id));
+      case 'settings.save': {
+        for (const list of [command.settings.team, command.settings.packages]) {
+          if (
+            new Set(list.map((x) => x.id)).size !== list.length ||
+            new Set(list.map((x) => x.name.toLowerCase())).size !== list.length
+          )
+            reject('Use unique names and IDs in team and package lists.');
+        }
+        const original = next.settings.team;
+        for (const member of original) {
+          const updated = command.settings.team.find((x) => x.id === member.id);
+          if (updated?.name !== member.name) {
+            const assigned =
+              next.bookings.some((b) =>
+                b.deliverables.some((d) => d.owner === member.name),
+              ) || allShoots(next).some((s) => s.crew.includes(member.name));
+            if (assigned)
+              reject(
+                'Reassign the crew and deliveries before renaming or removing ' +
+                  member.name +
+                  '.',
+              );
+          }
+        }
+        next.settings = command.settings;
+        return {};
+      }
+    }
+  }
+  const result = apply();
+  return { data: next, result };
+}
+
+export function viewFor(data: StudioData, actor: Actor): StudioData {
+  if (actor.role === 'owner') return data;
+  const name = data.settings.team.find(
+    (member) => member.id === actor.memberId && member.role === 'Editor',
+  )?.name;
+  return {
+    ...blankWorkspace(),
+    bookings: data.bookings
+      .filter(
+        (b) =>
+          b.status === 'Confirmed' &&
+          name &&
+          b.deliverables.some((item) => item.owner === name),
+      )
+      .map((b) => ({
+        id: b.id,
+        status: b.status,
+        deliverables: b.deliverables.filter((item) => item.owner === name),
+        clientId: '',
+        estimateId: '',
+        version: 0,
+        total: 0,
+        events: [],
+        milestones: [],
+        activity: [],
+        orderId: '',
+        date: '',
+      })),
+  };
+}
+
+export function blankWorkspace(): StudioData {
+  return {
+    clients: [],
+    leads: [],
+    quotes: [],
+    bookings: [],
+    shoots: [],
+    payments: [],
+    expenses: [],
+    documents: [],
+    settings: {
+      name: 'Shree Mukundam Capture',
+      contacts:
+        'Darshan Gajera: +91 99041 13173 · Prince Gajera: +91 83479 97413',
+      email: 'shreemukundamcapture@gmail.com',
+      address: '',
+      terms: '',
+      estimatePrefix: 'EST-',
+      orderPrefix: 'ORD-',
+      receiptPrefix: 'RCP-',
+      billPrefix: 'INV-',
+      packages: [],
+      team: [],
+    },
+  };
+}
