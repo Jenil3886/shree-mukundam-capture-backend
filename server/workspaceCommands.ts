@@ -16,6 +16,7 @@ import {
   quoteTotal,
   today,
   uid,
+  emptySettings,
   type Booking,
   type Client,
   type Shoot,
@@ -746,19 +747,6 @@ export function blankWorkspace(): StudioData {
     payments: [],
     expenses: [],
     documents: [],
-    settings: {
-      name: 'Shree Mukundam Capture',
-      contacts:
-        'Darshan Gajera: +91 99041 13173 · Prince Gajera: +91 83479 97413',
-      email: 'shreemukundamcapture@gmail.com',
-      address: '',
-      terms: '',
-      estimatePrefix: 'EST-',
-      orderPrefix: 'ORD-',
-      receiptPrefix: 'RCP-',
-      billPrefix: 'INV-',
-      packages: [],
-      team: [],
-    },
+    settings: structuredClone(emptySettings),
   };
 }

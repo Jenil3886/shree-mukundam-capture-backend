@@ -1,3 +1,28 @@
+export const studioBrand = {
+  name: 'Shree Capture',
+  email: 'shreemukundamcapture@gmail.com',
+  contacts: [
+    {
+      name: 'Jenil Gajera',
+      phone: '+91 63511 95084',
+      whatsapp: '916351195084',
+    },
+    {
+      name: 'Darshan Gajera',
+      phone: '+91 99041 13173',
+      whatsapp: '919904113173',
+    },
+    {
+      name: 'Prince Gajera',
+      phone: '+91 83479 97413',
+      whatsapp: '918347997413',
+    },
+  ],
+};
+export const studioContactText = studioBrand.contacts
+  .map((person) => `${person.name}: ${person.phone}`)
+  .join(' · ');
+
 export type DeliverableSelection = {
   id: string;
   kind:
@@ -234,9 +259,9 @@ export const overlap = (a: Shoot, b: Shoot) =>
   b.date + b.start < (a.endDate || a.date) + a.end &&
   a.crew.some((name) => b.crew.includes(name));
 export const emptySettings: Settings = {
-  name: 'Shree Mukundam Capture',
-  contacts: 'Darshan Gajera: +91 99041 13173 · Prince Gajera: +91 83479 97413',
-  email: 'shreemukundamcapture@gmail.com',
+  name: studioBrand.name,
+  contacts: studioContactText,
+  email: studioBrand.email,
   address: '',
   terms: '',
   estimatePrefix: 'EST-',

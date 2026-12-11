@@ -1,3 +1,4 @@
+import { studioBrand, studioContactText } from '../server/workspaceModel.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
@@ -565,5 +566,31 @@ test('structured selections survive revisions and produce one delivery item per 
   assert.deepEqual(
     data.documents[0].deliverables,
     data.quotes[0].versions[1].deliverables,
+  );
+});
+
+test('rebranding applies to new issues while historical document content stays intact', () => {
+  const f = bookingFixture();
+  const oldDocument = f.data().documents[0];
+  oldDocument.studio.name = 'Shree Mukundam Capture';
+  oldDocument.studio.contacts = 'Original issue-time contacts';
+  const snapshot = structuredClone(oldDocument);
+  f.command({
+    type: 'settings.save',
+    settings: {
+      ...f.data().settings,
+      name: studioBrand.name,
+      contacts: studioContactText,
+    },
+  });
+  const result = f.command({ type: 'bill.issue', id: f.booking });
+  const issued = f
+    .data()
+    .documents.find((document) => document.id === result.id)!;
+  assert.equal(issued.studio.name, 'Shree Capture');
+  assert.match(issued.studio.contacts, /Jenil Gajera: \+91 63511 95084/);
+  assert.deepEqual(
+    f.data().documents.find((document) => document.id === snapshot.id),
+    snapshot,
   );
 });

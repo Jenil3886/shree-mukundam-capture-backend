@@ -18,7 +18,11 @@ import {
   passwordPolicy,
 } from './password.js';
 import type { StudioCollections } from './database.js';
-import type { StudioData } from './workspaceModel.js';
+import {
+  studioBrand,
+  studioContactText,
+  type StudioData,
+} from './workspaceModel.js';
 
 type Replay = {
   requestId: string;
@@ -52,8 +56,27 @@ export function workspaceRecords({
 }: StudioCollections) {
   const router = Router();
 
-  async function getData() {
+  async function getData(): Promise<WorkspaceDocument> {
     const found = await workspaceData.findOne({ _id: 'studio' });
+    if (
+      found &&
+      /^Shree Mukundam(?: Capture| Studio)?$/i.test(
+        found.data.settings.name.trim(),
+      )
+    ) {
+      const migrated = await workspaceData.findOneAndUpdate(
+        { _id: 'studio', revision: found.revision },
+        {
+          $set: {
+            'data.settings.name': studioBrand.name,
+            'data.settings.contacts': studioContactText,
+          },
+          $inc: { revision: 1 },
+        },
+        { returnDocument: 'after' },
+      );
+      return migrated ?? (await getData());
+    }
     return (
       found ?? {
         _id: 'studio' as const,

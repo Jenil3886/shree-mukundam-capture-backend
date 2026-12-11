@@ -1,3 +1,4 @@
+import { studioBrand } from './workspaceModel.js';
 import { MongoClient } from 'mongodb';
 import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
@@ -78,7 +79,7 @@ const app = await createApp({
       await smtp.sendMail({
         from: emailFrom,
         to: email,
-        subject: 'Sign in to Shree Mukundam Capture',
+        subject: 'Sign in to ' + studioBrand.name,
         text: `Open this link to sign in to the studio:\n\n${link}\n\nThis link expires in 15 minutes and can be used once.`,
       });
     },
