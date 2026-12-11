@@ -215,7 +215,7 @@ export function workspaceRecords({
     if (!parsed.success)
       throw new WorkspaceError(
         422,
-        'Choose an Editor, enter a valid email and use a password of at least 12 characters (up to 256 UTF-8 bytes).',
+        'Choose an Editor, enter a valid email and use a password of at least 8 characters (up to 256 UTF-8 bytes).',
       );
     const { email, password, memberId } = parsed.data;
     const { data } = await getData();

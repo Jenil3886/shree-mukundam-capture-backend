@@ -41,7 +41,7 @@ async function promptPassword() {
   if (password !== confirm)
     throw new Error('Passwords do not match. No change made.');
   if (!passwordPolicy(password))
-    throw new Error('Use at least 12 characters and at most 256 UTF-8 bytes.');
+    throw new Error('Use at least 8 characters and at most 256 UTF-8 bytes.');
   return hashPassword(password);
 }
 

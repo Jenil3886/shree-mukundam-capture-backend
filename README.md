@@ -11,12 +11,10 @@ the private Studio app. The local defaults are `http://localhost:5175` and
 
 - `MONGODB_URI` and `MONGODB_DB` select the database. Its user needs read and
   write access and permission to create collections and indexes.
-- `STUDIO_ADMIN_EMAILS` accepts comma-separated approved addresses. Change the
-  list and restart the server to revoke access for a removed address.
 - `SMTP_URL` and `SMTP_FROM` configure a mail provider and verified sender.
   Use `smtps://USER:PASSWORD@HOST:465` or `smtp://USER:PASSWORD@HOST:587`.
   URL-encode credentials and disable sign-in link rewriting so the fragment
-  is preserved. Links expire after 15 minutes and work once.
+  is preserved. Links expire after 20 minutes and work once.
 - Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and
   `CLOUDINARY_API_SECRET` for your Cloudinary product environment.
 
@@ -37,6 +35,11 @@ Create a Node Web Service for this repository. Set:
 - Environment: `NODE_ENV=production`
 - Health Check Path: `/healthz`
 
+The project’s `.npmrc` includes the TypeScript compiler and type definitions
+when npm installs dependencies with `NODE_ENV=production`. If a build fails
+with `TS2688` for `node`, check that Render runs the build command above from
+the backend directory containing `package.json` and `.npmrc`.
+
 Node is pinned to 24.24.0, a Render-supported LTS release, and `npm start`
 serves the compiled `build/server/index.js`. Render provides `PORT`; the server
 binds to `0.0.0.0`. Set these required variables in Render:
@@ -52,22 +55,58 @@ and `api.example.com`) or a same-origin `/api` reverse proxy. If they are on
 different registrable domains, set `SESSION_COOKIE_SAME_SITE=none`; Secure cookies
 then require HTTPS. Browsers may block third-party cookies even with `SameSite=None`,
 so a same-site custom API domain or reverse proxy is the reliable deployment shape.
-Both existing frontends already set `credentials: 'include'`. Configure their
-`VITE_API_BASE_URL` at build time to the backend origin plus `/api`, for example
-`https://api.example.com/api`, or use `/api` behind a same-origin proxy. CORS only
-allows the exact configured `SITE_ORIGIN` and `STUDIO_ORIGIN`; workspace writes
-also require the Studio `Origin` and JSON content type as CSRF protection.
+Both frontends send `credentials: 'include'`. Set both `VITE_API_BASE_URL`
+values to the same API host plus `/api`, for example
+`https://api.example.com/api`, so the browser can share its host-only cookie.
+Set `VITE_STUDIO_URL` on the public frontend and `VITE_PORTFOLIO_URL` in Studio
+to the corresponding HTTPS origins for setup and recovery. CORS allows the
+configured origins. Only the Studio origin can make cross-origin workspace
+requests. If using separate same-origin proxies, scope the public proxy to
+photos, enquiries and the portfolio session endpoints. Separate proxy hosts
+have separate cookies, so the Owner may need to sign in on both sites.
 
-Optional `SMTP_URL` and `SMTP_FROM` enable email sign-in links for the portfolio
-admin. Without SMTP, password-based Studio owner login and business workflows
-continue to work; the email-link endpoint returns a clear 503 message. Optional
-Cloudinary variables enable persistent photo uploads. Business data is stored in
-MongoDB; the app does not use local disk for persistence.
+`SMTP_URL` and `SMTP_FROM` enable first-time setup and password recovery.
+`SMTP_FROM` must be a verified sender. On
+Render Free, choose a provider that supports STARTTLS on port 2525 and set
+`SMTP_URL=smtp://USER:PASSWORD@SMTP_HOST:2525`. Paid services can also use
+`smtp://USER:PASSWORD@SMTP_HOST:587` (STARTTLS) or
+`smtps://USER:PASSWORD@SMTP_HOST:465` (implicit TLS). Render blocks port 25.
+Use URL-encoded credentials and turn off click tracking for access emails so
+the link fragment reaches the Studio directly. Existing Studio email/password
+sign-in works without SMTP. Cloudinary variables enable persistent photo uploads.
 
 ## Private Studio Owner
 
-Run these commands from this backend repository. They use the MongoDB
-configuration in `.env`.
+Set `STUDIO_BOOTSTRAP_OWNER_EMAIL=gajerajenil44@gmail.com` and configure
+`SMTP_URL`, `SMTP_FROM`, and the exact HTTPS `STUDIO_ORIGIN`. Use MongoDB Atlas
+or a replica set that supports transactions. Use a single, consistent bootstrap
+email across all backend instances. The Studio frontend host must serve its SPA
+entry point for `/studio/*`, and both frontend builds need the correct
+`VITE_API_BASE_URL`.
+
+From `/studio/login`, choose **First-time setup**, enter the approved address,
+and choose **Email setup link**. The email opens **Set password**. Enter the
+new password twice, save, and choose **Open Studio**. Setup is eligible only
+when there is no Owner and the approved email has no workspace account.
+Keep existing accounts intact. If an Owner already exists, use
+**Forgot password?** with that account’s email. Active editors can recover
+their existing access through the same form.
+
+Links expire after 20 minutes and can only be used once. Setup and recovery
+commit the credential change, link consumption and replacement session together.
+Password recovery also invalidates all prior sessions and outstanding reset
+links for that account. The request confirmation is intentionally generic.
+Connection or authentication failures during SMTP verification show an error
+in the form. For requests that reach the form confirmation, use the
+`X-Request-Id` response header to find the eligibility, link creation and SMTP
+events in the backend logs. These events omit addresses and tokens. An
+`smtp-accepted` event records provider acceptance. Check the provider or the
+recipient inbox to confirm final delivery.
+
+The legacy CLI is retained for existing installations. Its previous configured
+Owner email was `gajerajenil08@gmail.com`. Run the status command only against
+the database you intend to inspect. The browser flow uses the configured
+bootstrap email and will not rename an existing CLI-provisioned Owner.
 
 ```sh
 npm run studio:owner
@@ -75,20 +114,17 @@ npm run studio:owner -- --status
 npm run studio:owner:reset
 ```
 
-The first command provisions the Studio Owner account for
-`gajerajenil08@gmail.com`. It prompts twice without echo and checks the stored
-account before reporting success. Use a password of at least 12 characters
-and at most 256 UTF-8 bytes. Running provisioning again reports the existing
-role. Use the dedicated reset command if a password must change. Reset
-invalidates existing Studio workspace sessions.
+Use browser setup for new installations. The CLI still prompts for passwords
+without echo. Studio passwords must have at least 8 characters and at most
+256 UTF-8 bytes.
 
-Studio sign-in uses `/api/workspace/login`, with authentication status and logout
-under the same namespace. The eight-hour workspace cookie is HTTP-only and
-uses Secure mode in production. Credentialed state-changing requests require
-the configured `STUDIO_ORIGIN` and JSON. Requests from the portfolio origin
-continue to use the existing `/api/studio` magic-link and photo endpoints.
-Production Studio and API hosts must be HTTPS and same-site, or serve the API
-through a same-origin reverse proxy. Password sign-in does not use SMTP.
+Studio uses `/api/workspace/login`, `/session` and `/logout`. The public photo
+editor uses `/api/studio/login`, `/session` and `/logout` with the same Owner
+account and session. The eight-hour cookie is HTTP-only and Secure in
+production. Login and logout require JSON and the origin for the corresponding
+frontend. Photo replacement requires the Owner role. The former portfolio
+magic-link login and its allowlist have been retired. Deploy the backend and
+public frontend together so the public sign-in form sends a password.
 
 ## Studio business records
 

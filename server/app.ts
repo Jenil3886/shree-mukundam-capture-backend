@@ -2,22 +2,24 @@ import express, { type ErrorRequestHandler } from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import type { Db } from 'mongodb';
-import { studioAuth, type AuthOptions } from './auth.js';
 import { ensureStudioIndexes, studioCollections } from './database.js';
 import { photoRoutes } from './photos.js';
 import { websiteEnquiries } from './websiteEnquiries.js';
-import { workspaceAuth } from './workspaceAuth.js';
+import { workspaceAuth, type WorkspaceAuthOptions } from './workspaceAuth.js';
 import { seedPhotoPlacements } from './seed.js';
 import type { PhotoStorage } from './services/cloudinary.js';
+import type { WorkspaceAccessOptions } from './workspaceAccess.js';
 
 export async function createApp({
   db,
   auth,
+  workspaceAccess,
   storage,
   trustProxy = 0,
 }: {
   db: Db;
-  auth: AuthOptions;
+  auth: WorkspaceAuthOptions;
+  workspaceAccess: WorkspaceAccessOptions;
   storage?: PhotoStorage;
   trustProxy?: number;
 }) {
@@ -25,7 +27,12 @@ export async function createApp({
   const collections = studioCollections(db);
   await ensureStudioIndexes(collections);
   await seedPhotoPlacements(collections.photos);
-  const studio = studioAuth(collections, auth);
+  const workspace = workspaceAuth(
+    collections,
+    auth,
+    db.client,
+    workspaceAccess,
+  );
 
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
@@ -84,11 +91,11 @@ export async function createApp({
     cookieParser(),
   );
   app.use('/api/enquiries', websiteEnquiries(collections, auth.origin));
-  app.use('/api/studio', studio.router);
-  app.use('/api/workspace', workspaceAuth(collections, auth));
+  app.use('/api/studio', workspace.portfolio);
+  app.use('/api/workspace', workspace.router);
   app.use(
     '/api/photos',
-    photoRoutes(collections.photos, studio.requireAdmin, storage),
+    photoRoutes(collections.photos, workspace.requireOwner, storage),
   );
   app.use('/api', (_req, res) =>
     res.status(404).json({ message: 'Endpoint not found.' }),

@@ -48,7 +48,7 @@ async function validatedImage(buffer: Buffer) {
 
 export function photoRoutes(
   photos: StudioCollections['photos'],
-  requireAdmin: RequestHandler,
+  requireOwner: RequestHandler,
   storage?: PhotoStorage,
 ) {
   const router = Router();
@@ -74,7 +74,7 @@ export function photoRoutes(
       );
   });
 
-  router.put('/:id', requireAdmin, multipart, async (req, res) => {
+  router.put('/:id', requireOwner, multipart, async (req, res) => {
     const id = req.params.id;
     if (typeof id !== 'string' || !placementIds.has(id)) {
       res.status(404).json({ message: 'Photo placement not found.' });

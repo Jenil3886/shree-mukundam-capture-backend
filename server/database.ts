@@ -26,6 +26,15 @@ export interface WorkspaceSession {
   expiresAt: Date;
 }
 
+export interface WorkspaceAccessLink {
+  _id: string;
+  purpose: 'setup' | 'reset';
+  email: string;
+  accountRevision?: number;
+  accountCreatedAt?: Date;
+  expiresAt: Date;
+}
+
 export function studioCollections(db: Db) {
   return {
     photos: db.collection<PhotoDocument>('photoPlacements'),
@@ -33,6 +42,12 @@ export function studioCollections(db: Db) {
     workspaceData: db.collection<WorkspaceDocument>('workspaceData'),
     workspaceAccounts: db.collection<WorkspaceAccount>('workspaceAccounts'),
     workspaceSessions: db.collection<WorkspaceSession>('workspaceSessions'),
+    workspaceAccessLinks: db.collection<WorkspaceAccessLink>(
+      'workspaceAccessLinks',
+    ),
+    workspaceAccessLocks: db.collection<{ _id: string; revision: number }>(
+      'workspaceAccessLocks',
+    ),
     links: db.collection<{ _id: string; email: string; expiresAt: Date }>(
       'studioLoginLinks',
     ),
@@ -53,6 +68,7 @@ export async function ensureStudioIndexes(collections: StudioCollections) {
       collections.links,
       collections.sessions,
       collections.workspaceSessions,
+      collections.workspaceAccessLinks,
       collections.limits,
     ].map((collection) =>
       collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),

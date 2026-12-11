@@ -1,9 +1,18 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { Router, type Request, type RequestHandler } from 'express';
-import type { AuthOptions } from './auth.js';
+import {
+  Router,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from 'express';
+import type { ClientSession, MongoClient } from 'mongodb';
 import { workspaceRecords } from './workspaceRecords.js';
 import { withinLimit } from './authRateLimit.js';
-import type { StudioCollections } from './database.js';
+import type { StudioCollections, WorkspaceAccount } from './database.js';
+import {
+  workspaceAccessRoutes,
+  type WorkspaceAccessOptions,
+} from './workspaceAccess.js';
 import {
   checkPassword,
   hashPassword,
@@ -17,13 +26,18 @@ const hashToken = (token: string) =>
   createHash('sha256').update(token).digest('hex');
 const invalidCredentials = { message: 'Invalid email or password.' };
 
+export interface WorkspaceAuthOptions {
+  origin: string;
+  studioOrigin?: string;
+  secure: boolean;
+  sameSite: 'lax' | 'none';
+}
+
 export function workspaceAuth(
   collections: StudioCollections,
-  {
-    studioOrigin,
-    secure,
-    sameSite,
-  }: Pick<AuthOptions, 'studioOrigin' | 'secure' | 'sameSite'>,
+  { origin, studioOrigin, secure, sameSite }: WorkspaceAuthOptions,
+  client: MongoClient,
+  accessOptions: WorkspaceAccessOptions,
 ) {
   const {
     workspaceAccounts: accounts,
@@ -47,14 +61,14 @@ export function workspaceAuth(
       : undefined;
   }
 
-  async function activeRole(account: {
-    role: 'owner' | 'editor';
-    memberId?: string;
-  }) {
+  async function activeRole(
+    account: Pick<WorkspaceAccount, 'role' | 'memberId'>,
+    session?: ClientSession,
+  ) {
     if (account.role === 'owner') return { role: 'owner' as const };
     const record = await workspaceData.findOne(
       { _id: 'studio' },
-      { projection: { 'data.settings.team': 1 } },
+      { projection: { 'data.settings.team': 1 }, session },
     );
     const member = record?.data.settings.team.find(
       (m) => m.id === account.memberId && m.role === 'Editor',
@@ -62,6 +76,32 @@ export function workspaceAuth(
     return member
       ? { role: 'editor' as const, memberId: member.id }
       : undefined;
+  }
+
+  async function prepareSession(
+    req: Request,
+    account: WorkspaceAccount,
+    session?: ClientSession,
+  ) {
+    const previous = sessionId(req);
+    if (previous) await sessions.deleteOne({ _id: previous }, { session });
+    const token = randomBytes(32).toString('base64url');
+    const expiresAt = new Date(Date.now() + sessionDuration);
+    await sessions.insertOne(
+      {
+        _id: hashToken(token),
+        email: account._id,
+        accountRevision: account.revision,
+        role: account.role,
+        expiresAt,
+      },
+      { session },
+    );
+    return (res: Response) => {
+      res
+        .cookie(cookie, token, { ...cookieOptions, maxAge: sessionDuration })
+        .json({ authenticated: true, role: account.role, expiresAt });
+    };
   }
 
   const requireWorkspace: RequestHandler = async (req, res, next) => {
@@ -93,98 +133,127 @@ export function workspaceAuth(
     next();
   };
 
-  router.use((req, res, next) => {
-    res.set('Cache-Control', 'no-store');
-    if (
-      req.method !== 'GET' &&
-      req.method !== 'HEAD' &&
-      (!studioOrigin ||
-        req.get('Origin') !== studioOrigin ||
-        !req.is('application/json'))
-    ) {
-      res
-        .status(403)
-        .json({ message: 'This request must come from the Studio app.' });
-      return;
-    }
-    next();
-  });
-
-  router.post('/login', async (req, res) => {
-    const email =
-      typeof req.body?.email === 'string' ? normalizeEmail(req.body.email) : '';
-    const password =
-      typeof req.body?.password === 'string' ? req.body.password : '';
-    if (
-      !(await withinLimit(
-        limits,
-        `workspace-login-ip:${req.ip ?? 'unknown'}`,
-        20,
-      ))
-    ) {
-      res
-        .status(429)
-        .json({ message: 'Too many attempts. Try again in a few minutes.' });
-      return;
-    }
-
-    if (!isValidEmail(email) || !isAcceptablePassword(password)) {
-      res.status(401).json(invalidCredentials);
-      return;
-    }
-
-    if (!(await withinLimit(limits, `workspace-login-email:${email}`, 8))) {
-      res
-        .status(429)
-        .json({ message: 'Too many attempts. Try again in a few minutes.' });
-      return;
-    }
-
-    const owner = await accounts.findOne({ _id: email });
-    if (!dummyHash) {
-      dummyHash = hashPassword(randomBytes(32).toString('base64url')).catch(
-        (error) => {
-          dummyHash = undefined;
-          throw error;
-        },
-      );
-    }
-    const fallback = await dummyHash;
-    const match = await checkPassword(
-      owner?.passwordHash ?? fallback,
-      password,
-    );
-    const actor = match && owner ? await activeRole(owner) : undefined;
-    if (!actor || !owner) {
-      res.status(401).json(invalidCredentials);
-      return;
-    }
-
-    const previous = sessionId(req);
-    if (previous) await sessions.deleteOne({ _id: previous });
-    const token = randomBytes(32).toString('base64url');
-    const expiresAt = new Date(Date.now() + sessionDuration);
-    await sessions.insertOne({
-      _id: hashToken(token),
-      email: owner._id,
-      accountRevision: owner.revision,
-      role: actor.role,
-      expiresAt,
+  const requireOwner: RequestHandler = (req, res, next) =>
+    requireWorkspace(req, res, (error?: unknown) => {
+      if (error) return next(error);
+      if (res.locals.workspaceActor.role !== 'owner') {
+        res
+          .status(403)
+          .json({ message: 'Only the Studio Owner can edit photos.' });
+        return;
+      }
+      next();
     });
-    res
-      .cookie(cookie, token, { ...cookieOptions, maxAge: sessionDuration })
-      .json({ authenticated: true, role: actor.role, expiresAt });
-  });
 
-  router.get('/session', requireWorkspace, (_req, res) => {
-    res.json(res.locals.ownerSession);
-  });
+  function protectOrigin(allowedOrigin: string | undefined): RequestHandler {
+    return (req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      if (
+        req.method !== 'GET' &&
+        req.method !== 'HEAD' &&
+        (!allowedOrigin ||
+          req.get('Origin') !== allowedOrigin ||
+          !req.is('application/json'))
+      ) {
+        res
+          .status(403)
+          .json({ message: 'This request must come from the Studio app.' });
+        return;
+      }
+      next();
+    };
+  }
 
-  router.post('/logout', async (req, res) => {
-    const id = sessionId(req);
-    if (id) await sessions.deleteOne({ _id: id });
-    res.clearCookie(cookie, cookieOptions).status(204).end();
-  });
+  router.use(protectOrigin(studioOrigin));
+
+  router.use(
+    '/access',
+    workspaceAccessRoutes(
+      collections,
+      client,
+      studioOrigin,
+      accessOptions,
+      async (account, transaction) =>
+        !!(await activeRole(account, transaction)),
+      prepareSession,
+    ),
+  );
+
+  function sessionRoutes(ownerOnly: boolean) {
+    const sessionRouter = Router();
+    sessionRouter.post('/login', async (req, res) => {
+      const email =
+        typeof req.body?.email === 'string'
+          ? normalizeEmail(req.body.email)
+          : '';
+      const password =
+        typeof req.body?.password === 'string' ? req.body.password : '';
+      if (
+        !(await withinLimit(
+          limits,
+          `workspace-login-ip:${req.ip ?? 'unknown'}`,
+          20,
+        ))
+      ) {
+        res
+          .status(429)
+          .json({ message: 'Too many attempts. Try again in a few minutes.' });
+        return;
+      }
+
+      if (!isValidEmail(email) || !isAcceptablePassword(password)) {
+        res.status(401).json(invalidCredentials);
+        return;
+      }
+
+      if (!(await withinLimit(limits, `workspace-login-email:${email}`, 8))) {
+        res
+          .status(429)
+          .json({ message: 'Too many attempts. Try again in a few minutes.' });
+        return;
+      }
+
+      const owner = await accounts.findOne({ _id: email });
+      if (!dummyHash) {
+        dummyHash = hashPassword(randomBytes(32).toString('base64url')).catch(
+          (error) => {
+            dummyHash = undefined;
+            throw error;
+          },
+        );
+      }
+      const fallback = await dummyHash;
+      const match = await checkPassword(
+        owner?.passwordHash ?? fallback,
+        password,
+      );
+      const actor = match && owner ? await activeRole(owner) : undefined;
+      if (!actor || !owner || (ownerOnly && actor.role !== 'owner')) {
+        res.status(401).json(invalidCredentials);
+        return;
+      }
+
+      const respond = await prepareSession(req, owner);
+      respond(res);
+    });
+
+    sessionRouter.get(
+      '/session',
+      ownerOnly ? requireOwner : requireWorkspace,
+      (_req, res) => {
+        res.json(res.locals.ownerSession);
+      },
+    );
+
+    sessionRouter.post('/logout', async (req, res) => {
+      const id = sessionId(req);
+      if (id) await sessions.deleteOne({ _id: id });
+      res.clearCookie(cookie, cookieOptions).status(204).end();
+    });
+    return sessionRouter;
+  }
+
+  router.use(sessionRoutes(false));
 
   router.use(requireWorkspace);
   router.use(workspaceRecords(collections));
@@ -193,5 +262,7 @@ export function workspaceAuth(
       .status(404)
       .json({ message: 'This Studio endpoint is not implemented.' });
   });
-  return router;
+  const portfolio = Router();
+  portfolio.use(protectOrigin(origin), sessionRoutes(true));
+  return { router, portfolio, requireOwner };
 }

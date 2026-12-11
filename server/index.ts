@@ -1,8 +1,8 @@
-import { studioBrand } from './workspaceModel.js';
 import { MongoClient } from 'mongodb';
 import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
 import { cloudinaryStorage } from './services/cloudinary.js';
+import { isValidEmail, normalizeEmail } from './password.js';
 
 const env = process.env;
 const production = env.NODE_ENV === 'production';
@@ -75,12 +75,6 @@ if (sameSite === 'none' && !production) {
   throw new Error('SESSION_COOKIE_SAME_SITE=none requires production HTTPS.');
 }
 
-const approvedEmails = new Set(
-  (env.STUDIO_ADMIN_EMAILS ?? '')
-    .split(',')
-    .map((email) => email.trim().toLowerCase())
-    .filter(Boolean),
-);
 let smtpUrl: URL | undefined;
 try {
   smtpUrl = env.SMTP_URL ? new URL(env.SMTP_URL) : undefined;
@@ -108,7 +102,12 @@ const smtp = smtpUrl
     })
   : undefined;
 const emailFrom = env.SMTP_FROM?.trim();
-const emailConfigured = !!smtp && !!emailFrom;
+const bootstrapEmail = normalizeEmail(env.STUDIO_BOOTSTRAP_OWNER_EMAIL ?? '');
+if (bootstrapEmail && !isValidEmail(bootstrapEmail)) {
+  throw new Error(
+    'STUDIO_BOOTSTRAP_OWNER_EMAIL must be a valid email address.',
+  );
+}
 const storage =
   env.CLOUDINARY_CLOUD_NAME &&
   env.CLOUDINARY_API_KEY &&
@@ -120,11 +119,9 @@ const storage =
       })
     : undefined;
 
-if (!storage || !emailConfigured || !approvedEmails.size) {
-  console.warn(
-    'Optional portfolio photo editing requires Cloudinary, SMTP and approved portfolio admin emails. Studio owner email/password sign-in remains available.',
-  );
-}
+if (!storage) console.warn('Portfolio photo uploads require Cloudinary.');
+if (!smtp || !emailFrom)
+  console.warn('Studio setup and password recovery require SMTP.');
 
 const client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 5000 });
 let server:
@@ -135,22 +132,30 @@ try {
   await client.connect();
   const app = await createApp({
     db: client.db(databaseName),
+    workspaceAccess: {
+      bootstrapEmail: bootstrapEmail || undefined,
+      mail:
+        smtp && emailFrom
+          ? {
+              verify: () => smtp.verify(),
+              async send(email, subject, text) {
+                const result = await smtp.sendMail({
+                  from: emailFrom,
+                  to: email,
+                  subject,
+                  text,
+                });
+                if (!result.accepted.length)
+                  throw new Error('SMTP did not accept the recipient.');
+              },
+            }
+          : undefined,
+    },
     auth: {
       origin,
       studioOrigin,
       secure: production,
       sameSite,
-      emailConfigured,
-      approvedEmails,
-      async sendLoginLink(email, link) {
-        if (!smtp || !emailFrom) throw new Error('SMTP is not configured');
-        await smtp.sendMail({
-          from: emailFrom,
-          to: email,
-          subject: 'Sign in to ' + studioBrand.name,
-          text: `Open this link to sign in to the studio:\n\n${link}\n\nThis link expires in 15 minutes and can be used once.`,
-        });
-      },
     },
     storage,
     trustProxy,
