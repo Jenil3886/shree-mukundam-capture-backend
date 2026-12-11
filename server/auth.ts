@@ -15,6 +15,8 @@ export interface AuthOptions {
   origin: string;
   studioOrigin?: string;
   secure: boolean;
+  sameSite: 'lax' | 'none';
+  emailConfigured: boolean;
   approvedEmails: ReadonlySet<string>;
   sendLoginLink(email: string, link: string): Promise<void>;
 }
@@ -28,7 +30,7 @@ export function studioAuth(
   const cookieOptions = {
     httpOnly: true,
     secure: options.secure,
-    sameSite: 'lax',
+    sameSite: options.sameSite,
     path: '/',
   } as const;
 
@@ -73,11 +75,19 @@ export function studioAuth(
     next();
   });
   router.post('/login', async (req, res) => {
+    if (!options.emailConfigured) {
+      res.status(503).json({
+        message:
+          'Email sign-in is unavailable because SMTP is not configured. Use Studio owner email and password sign-in.',
+      });
+      return;
+    }
     const email =
       typeof req.body?.email === 'string'
         ? req.body.email.trim().toLowerCase()
         : '';
     const ip = req.ip ?? 'unknown';
+    let emailDeliveryFailed = false;
     if (
       (await withinLimit(collections.limits, `login-ip:${ip}`, 10)) &&
       email.length <= 254 &&
@@ -94,10 +104,20 @@ export function studioAuth(
           options.studioOrigin && origin === options.studioOrigin
             ? options.studioOrigin
             : options.origin;
-        void emailLink(email, destination).catch(() =>
-          console.error('Studio sign-in email could not be delivered.'),
-        );
+        try {
+          await emailLink(email, destination);
+        } catch {
+          console.error('Studio sign-in email could not be delivered.');
+          emailDeliveryFailed = true;
+        }
       }
+    }
+    if (emailDeliveryFailed) {
+      res.status(503).json({
+        message:
+          'Email delivery is temporarily unavailable. Please try again later.',
+      });
+      return;
     }
     res.status(202).json({
       message:

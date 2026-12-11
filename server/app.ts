@@ -29,6 +29,14 @@ export async function createApp({
 
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
+  app.get('/healthz', async (_req, res) => {
+    try {
+      await db.command({ ping: 1 });
+      res.status(200).json({ status: 'ok' });
+    } catch {
+      res.status(503).json({ status: 'unavailable' });
+    }
+  });
   app.use('/api', (req, res, next) => {
     const origin = req.get('Origin');
     res.vary('Origin');

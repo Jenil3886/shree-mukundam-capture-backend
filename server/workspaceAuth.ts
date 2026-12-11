@@ -19,7 +19,11 @@ const invalidCredentials = { message: 'Invalid email or password.' };
 
 export function workspaceAuth(
   collections: StudioCollections,
-  { studioOrigin, secure }: Pick<AuthOptions, 'studioOrigin' | 'secure'>,
+  {
+    studioOrigin,
+    secure,
+    sameSite,
+  }: Pick<AuthOptions, 'studioOrigin' | 'secure' | 'sameSite'>,
 ) {
   const {
     workspaceAccounts: accounts,
@@ -32,7 +36,7 @@ export function workspaceAuth(
   const cookieOptions = {
     httpOnly: true,
     secure,
-    sameSite: 'lax',
+    sameSite,
     path: '/',
   } as const;
   let dummyHash: Promise<string> | undefined;
