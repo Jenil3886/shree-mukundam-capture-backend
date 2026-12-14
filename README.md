@@ -61,9 +61,12 @@ values to the same API host plus `/api`, for example
 Set `VITE_STUDIO_URL` on the public frontend and `VITE_PORTFOLIO_URL` in Studio
 to the corresponding HTTPS origins for setup and recovery. CORS allows the
 configured origins. Only the Studio origin can make cross-origin workspace
-requests. If using separate same-origin proxies, scope the public proxy to
-photos, enquiries and the portfolio session endpoints. Separate proxy hosts
-have separate cookies, so the Owner may need to sign in on both sites.
+requests. For account switching across both apps, point both frontends to
+the same API host so they share its host-only cookie. Separate proxy hosts
+have separate cookie jars and cannot share the browser session.
+Authenticated tabs recheck on a session change event, with polling and
+focus checks as fallback. Keep the API session event streams unbuffered
+when using a reverse proxy.
 
 `SMTP_URL` and `SMTP_FROM` enable first-time setup and password recovery.
 `SMTP_FROM` must be a verified sender. On
@@ -75,56 +78,64 @@ Use URL-encoded credentials and turn off click tracking for access emails so
 the link fragment reaches the Studio directly. Existing Studio email/password
 sign-in works without SMTP. Cloudinary variables enable persistent photo uploads.
 
-## Private Studio Owner
+## Studio setup and accounts
 
-Set `STUDIO_BOOTSTRAP_OWNER_EMAIL=gajerajenil44@gmail.com` and configure
-`SMTP_URL`, `SMTP_FROM`, and the exact HTTPS `STUDIO_ORIGIN`. Use MongoDB Atlas
-or a replica set that supports transactions. Use a single, consistent bootstrap
-email across all backend instances. The Studio frontend host must serve its SPA
-entry point for `/studio/*`, and both frontend builds need the correct
-`VITE_API_BASE_URL`.
+The Studio sign-in page calls `GET /api/workspace/access/bootstrap-status`.
+An empty `users` collection shows **Set up your Studio**. Submit the approved
+email and follow the link to set and confirm a password. The link expires after
+20 minutes. The server creates the first Owner, invalidates all remaining setup
+links, and starts a normal session in a single transaction. Once any user
+exists, Studio shows password sign-in instead. Use **Forgot password?** for
+recovery and **Team & Access** to invite additional members.
 
-From `/studio/login`, choose **First-time setup**, enter the approved address,
-and choose **Email setup link**. The email opens **Set password**. Enter the
-new password twice, save, and choose **Open Studio**. Setup is eligible only
-when there is no Owner and the approved email has no workspace account.
-Keep existing accounts intact. If an Owner already exists, use
-**Forgot password?** with that account’s email. Active editors can recover
-their existing access through the same form.
+On first startup, the backend copies password accounts from `workspaceAccounts`
+to `users` and records completion in the same transaction. It preserves IDs,
+password hashes, roles, roster references, account revisions and timestamps.
+The unique `emailNormalized` index rejects conflicting addresses. Resolve any
+conflict before retrying startup. The original collection is retained for
+reference. The historic `studioAdmins` collection only records prior
+magic-link sign-ins. It does not contain password accounts and does not count
+toward bootstrap. Business records and audit events stay in their original
+collections.
 
-Links expire after 20 minutes and can only be used once. Setup and recovery
-commit the credential change, link consumption and replacement session together.
-Password recovery also invalidates all prior sessions and outstanding reset
-links for that account. The request confirmation is intentionally generic.
-Connection or authentication failures during SMTP verification show an error
-in the form. For requests that reach the form confirmation, use the
-`X-Request-Id` response header to find the eligibility, link creation and SMTP
-events in the backend logs. These events omit addresses and tokens. An
-`smtp-accepted` event records provider acceptance. Check the provider or the
-recipient inbox to confirm final delivery.
+`workspaceSessions` keeps the active session records and their expiry.
+`workspaceAccessLinks` keeps hashed bootstrap and recovery links.
+`workspaceInvitations` keeps hashed invitation links and invitation history.
+`workspaceAccessLocks` serializes account operations and tracks migration.
+The retired magic-link sessions and links are no longer read by the backend.
 
-The legacy CLI is retained for existing installations. Its previous configured
-Owner email was `gajerajenil08@gmail.com`. Run the status command only against
-the database you intend to inspect. The browser flow uses the configured
-bootstrap email and will not rename an existing CLI-provisioned Owner.
+### Render settings
 
-```sh
-npm run studio:owner
-npm run studio:owner -- --status
-npm run studio:owner:reset
-```
+Set `STUDIO_ADMIN_EMAILS=gajerajenil08@gmail.com` on the backend service.
+The backend reads this allowlist at startup. Locally, an inherited variable
+takes precedence over `.env`. Restart the local backend after editing either.
+On Render, a service-level value takes precedence over linked environment
+groups. Apply the new value with a deploy. The old
+`STUDIO_BOOTSTRAP_OWNER_EMAIL` setting is retired.
 
-Use browser setup for new installations. The CLI still prompts for passwords
-without echo. Studio passwords must have at least 8 characters and at most
-256 UTF-8 bytes.
+Setup checks the complete address after trimming whitespace and lowercasing.
+Unauthorised addresses return an error before SMTP is called. Setup success
+means SMTP accepted the message. Check the provider logs or inbox to confirm
+delivery. The response's `X-Request-Id` correlates with backend events such as
+`setup-address-rejected`, `smtp-accepted`, or `smtp-send-failed`.
 
-Studio uses `/api/workspace/login`, `/session` and `/logout`. The public photo
-editor uses `/api/studio/login`, `/session` and `/logout` with the same Owner
-account and session. The eight-hour cookie is HTTP-only and Secure in
-production. Login and logout require JSON and the origin for the corresponding
-frontend. Photo replacement requires the Owner role. The former portfolio
-magic-link login and its allowlist have been retired. Deploy the backend and
-public frontend together so the public sign-in form sends a password.
+Keep the existing `MONGODB_URI` and `MONGODB_DB` for the intended database.
+MongoDB Atlas or a MongoDB replica set with transactions is required.
+Set `NODE_ENV=production`, `HOST=0.0.0.0` and `TRUST_PROXY_HOPS=1`.
+Render provides `PORT`. Use the exact deployed HTTPS origins for
+`STUDIO_ORIGIN` and `SITE_ORIGIN`. Set `SMTP_URL` and `SMTP_FROM` using
+your mail provider’s credentials and verified sender address.
+
+Set `SESSION_COOKIE_SAME_SITE=lax` for same-site deployments or `none`
+when the browser must send cookies cross-site. Prefer frontends and API on
+the same site for compatibility with browsers that block third-party cookies.
+Set both frontend builds’ `VITE_API_BASE_URL` to the shared HTTPS backend URL
+ending in `/api`. Set the public frontend’s `VITE_STUDIO_URL` to the Studio
+origin, and Studio’s `VITE_PORTFOLIO_URL` to the public origin.
+
+Deploy the backend and Studio changes together so the new sign-in screen can
+read bootstrap status. The public editor uses the same accounts and sessions
+through `/api/studio`. Its photo mutations require portfolio write permission.
 
 ## Studio business records
 

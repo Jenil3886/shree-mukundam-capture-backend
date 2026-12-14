@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
-import { MongoServerError, type Collection } from 'mongodb';
+import { MongoServerError, type Collection, type MongoClient } from 'mongodb';
 import { z } from 'zod';
 import {
   applyCommand,
@@ -11,13 +11,10 @@ import {
   type Actor,
   type CommandResult,
 } from './workspaceCommands.js';
-import {
-  hashPassword,
-  isValidEmail,
-  normalizeEmail,
-  passwordPolicy,
-} from './password.js';
+import { isValidEmail, normalizeEmail, checkPassword } from './password.js';
 import type { StudioCollections } from './database.js';
+import type { WorkspaceAccessOptions } from './workspaceAccess.js';
+import { hasPermission } from './permissions.js';
 import {
   studioBrand,
   studioContactText,
@@ -43,17 +40,18 @@ const commandRequest = z.object({
   revision: z.number().int().nonnegative(),
   command: commandSchema,
 });
-const editorRequest = z.object({
-  memberId: z.uuid(),
-  email: z.string().max(254).transform(normalizeEmail).refine(isValidEmail),
-  password: z.string().refine(passwordPolicy),
-});
-
-export function workspaceRecords({
-  workspaceData,
-  workspaceAccounts,
-  workspaceSessions,
-}: StudioCollections) {
+export function workspaceRecords(
+  {
+    workspaceData,
+    users,
+    workspaceSessions,
+    workspaceInvitations,
+    workspaceAudit,
+    workspaceAccessLocks,
+  }: StudioCollections,
+  access: WorkspaceAccessOptions & { studioOrigin?: string },
+  client: MongoClient,
+) {
   const router = Router();
 
   async function getData(): Promise<WorkspaceDocument> {
@@ -96,6 +94,223 @@ export function workspaceRecords({
     }
     next();
   };
+  const canReadDocuments: RequestHandler = (_req, res, next) => {
+    if (!hasPermission(res.locals.workspaceActor?.role, 'documents.read')) {
+      res.status(403).json({
+        message: 'Your role does not have permission to view issued documents.',
+      });
+      return;
+    }
+    next();
+  };
+
+  async function verifyCurrentPassword(email: string, value: unknown) {
+    const account = await users.findOne({
+      _id: email,
+      status: { $ne: 'suspended' },
+    });
+    if (
+      typeof value !== 'string' ||
+      !account ||
+      !(await checkPassword(account.passwordHash, value))
+    )
+      throw new WorkspaceError(
+        403,
+        'Enter your current password to confirm this account change.',
+      );
+    return account;
+  }
+
+  async function audit(
+    action: string,
+    actor: string,
+    target: string,
+    result: 'success' | 'failure' = 'success',
+  ) {
+    await workspaceAudit.insertOne({
+      action,
+      actor,
+      target,
+      result,
+      timestamp: new Date(),
+    });
+  }
+
+  async function invite(
+    email: string,
+    name: string,
+    role: string,
+    memberId: string | undefined,
+    actor: string,
+  ) {
+    if (!access.mail || !access.studioOrigin)
+      throw new WorkspaceError(
+        503,
+        'Invitation email is unavailable. Configure SMTP and the Studio origin first.',
+      );
+    if (!['owner', 'manager', 'editor', 'portfolio-editor'].includes(role))
+      throw new WorkspaceError(422, 'Choose a valid account role.');
+    if (role === 'editor') {
+      const data = await getData();
+      if (
+        !memberId ||
+        !data.data.settings.team.some(
+          (member) => member.id === memberId && member.role === 'Editor',
+        )
+      )
+        throw new WorkspaceError(
+          422,
+          'Choose a saved Studio team member for Editor access.',
+        );
+    }
+    if (await users.findOne({ emailNormalized: email }))
+      throw new WorkspaceError(
+        409,
+        'An account already exists for this email. Change its role or status from Team & Access.',
+      );
+    await workspaceInvitations.updateMany(
+      { email, status: 'pending' },
+      { $set: { status: 'revoked' } },
+    );
+    const token = randomBytes(32).toString('base64url');
+    const id = randomUUID();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await workspaceInvitations.insertOne({
+      _id: id,
+      tokenHash: createHash('sha256').update(token).digest('hex'),
+      email,
+      name,
+      role: role as 'owner' | 'manager' | 'editor' | 'portfolio-editor',
+      ...(memberId && { memberId }),
+      invitedBy: actor,
+      createdAt: new Date(),
+      expiresAt,
+      status: 'pending',
+    });
+    const link = new URL('/studio/invitations/accept', access.studioOrigin);
+    link.hash = `token=${token}`;
+    try {
+      await access.mail.send(
+        email,
+        'Invitation to Shree Capture Studio',
+        `Hello ${name},\n\nYou have been invited to Shree Capture with the ${role} role. Set your password using this single-use link (expires in 7 days):\n\n${link.href}`,
+      );
+    } catch {
+      await workspaceInvitations.updateOne(
+        { _id: id, status: 'pending' },
+        { $set: { status: 'revoked' } },
+      );
+      throw new WorkspaceError(
+        503,
+        'The invitation could not be emailed. Check the email service and try again.',
+      );
+    }
+    await audit('invitation.create', actor, email);
+    return {
+      id,
+      email,
+      name,
+      role,
+      createdAt: new Date(),
+      expiresAt,
+      status: 'pending' as const,
+    };
+  }
+
+  async function ownerChange(
+    target: string,
+    actor: string,
+    update: Record<string, unknown>,
+    action: string,
+  ) {
+    try {
+      await client.withSession((session) =>
+        session.withTransaction(
+          async () => {
+            await workspaceAccessLocks.updateOne(
+              { _id: 'owner-team-admin' },
+              { $inc: { revision: 1 } },
+              { upsert: true, session },
+            );
+            const current = await users.findOne(
+              { emailNormalized: target },
+              { session },
+            );
+            if (!current)
+              throw new WorkspaceError(404, 'Team account not found.');
+            if (update.role === 'editor' || update.memberId !== undefined) {
+              const memberId =
+                typeof update.memberId === 'string'
+                  ? update.memberId
+                  : current.memberId;
+              const workspace = await getData();
+              if (
+                !memberId ||
+                !workspace.data.settings.team.some(
+                  (member) =>
+                    member.id === memberId && member.role === 'Editor',
+                )
+              )
+                throw new WorkspaceError(
+                  422,
+                  'Assign this account to a saved Studio team member with the Editor role first.',
+                );
+              update.memberId = memberId;
+            }
+            if (
+              current.role === 'owner' &&
+              ((update.role !== undefined && update.role !== 'owner') ||
+                update.status === 'suspended')
+            ) {
+              const activeOwners = await users.countDocuments(
+                { role: 'owner', status: { $ne: 'suspended' } },
+                { session },
+              );
+              if (activeOwners <= 1)
+                throw new WorkspaceError(
+                  409,
+                  'This is the last active Owner. Promote another active member before changing or suspending this account.',
+                );
+            }
+            await users.updateOne(
+              { _id: current._id, revision: current.revision },
+              { $set: update, $inc: { revision: 1 } },
+              { session },
+            );
+            await workspaceSessions.deleteMany(
+              { email: current._id },
+              { session },
+            );
+            await workspaceAudit.insertOne(
+              {
+                actor,
+                action,
+                target,
+                result: 'success',
+                timestamp: new Date(),
+              },
+              { session },
+            );
+          },
+          {
+            readConcern: { level: 'snapshot' },
+            writeConcern: { w: 'majority' },
+          },
+        ),
+      );
+    } catch (error) {
+      await workspaceAudit
+        .insertOne({
+          actor,
+          action,
+          target,
+          result: 'failure',
+          timestamp: new Date(),
+        })
+        .catch(() => undefined);
+      throw error;
+    }
+  }
 
   // One conditional update commits each command and its replay receipt together.
   async function commit(
@@ -193,7 +408,7 @@ export function workspaceRecords({
       ),
     );
   });
-  router.get('/documents/:id', onlyOwner, async (req, res) => {
+  router.get('/documents/:id', canReadDocuments, async (req, res) => {
     const { data } = await getData();
     const document = data.documents.find((d) => d.id === req.params.id);
     if (!document) {
@@ -202,59 +417,246 @@ export function workspaceRecords({
     }
     res.json(document);
   });
+  router.get('/team/members', onlyOwner, async (_req, res) => {
+    const members = await users
+      .find(
+        {},
+        {
+          projection: {
+            _id: 1,
+            name: 1,
+            role: 1,
+            status: 1,
+            createdAt: 1,
+            memberId: 1,
+          },
+        },
+      )
+      .sort({ createdAt: 1 })
+      .toArray();
+    res.json(
+      members.map(({ _id, ...member }) => ({
+        email: _id,
+        ...member,
+        status: member.status ?? 'active',
+      })),
+    );
+  });
+  router.get('/team/invitations', onlyOwner, async (_req, res) => {
+    const now = new Date();
+    await workspaceInvitations.updateMany(
+      { status: 'pending', expiresAt: { $lte: now } },
+      { $set: { status: 'expired' } },
+    );
+    const invitations = await workspaceInvitations
+      .find(
+        {},
+        {
+          projection: { tokenHash: 0 },
+        },
+      )
+      .sort({ createdAt: -1 })
+      .limit(250)
+      .toArray();
+    res.json(invitations);
+  });
+  router.get('/team/sessions', onlyOwner, async (_req, res) => {
+    const sessions = await workspaceSessions
+      .find(
+        { expiresAt: { $gt: new Date() }, replacedAt: { $exists: false } },
+        {
+          projection: { email: 1, role: 1, expiresAt: 1, createdAt: 1 },
+        },
+      )
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(
+      sessions.map(({ _id, ...session }) => ({
+        id: _id,
+        ...session,
+        current: _id === res.locals.currentSessionId,
+      })),
+    );
+  });
+  router.get('/audit', onlyOwner, async (_req, res) => {
+    const events = await workspaceAudit
+      .find(
+        {},
+        {
+          projection: {
+            _id: 0,
+            actor: 1,
+            action: 1,
+            target: 1,
+            timestamp: 1,
+            result: 1,
+          },
+        },
+      )
+      .sort({ timestamp: -1 })
+      .limit(250)
+      .toArray();
+    res.json(events);
+  });
+  router.post('/team/invitations', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const email =
+      typeof req.body?.email === 'string' ? normalizeEmail(req.body.email) : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!isValidEmail(email) || !name || name.length > 120)
+      throw new WorkspaceError(
+        422,
+        'Enter a valid email address and member name.',
+      );
+    const item = await invite(
+      email,
+      name,
+      String(req.body?.role ?? ''),
+      typeof req.body?.memberId === 'string' ? req.body.memberId : undefined,
+      actor,
+    );
+    res.status(201).json(item);
+  });
+  router.post('/team/invitations/:id/resend', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const old = await workspaceInvitations.findOne({ _id: req.params.id });
+    if (!old || old.status === 'accepted')
+      throw new WorkspaceError(
+        409,
+        'This invitation can no longer be resent. Create a new invitation instead.',
+      );
+    const item = await invite(
+      old.email,
+      old.name,
+      old.role,
+      old.memberId,
+      actor,
+    );
+    await audit('invitation.resend', actor, old.email);
+    res.status(201).json(item);
+  });
+  router.post('/team/invitations/:id/revoke', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const invitation = await workspaceInvitations.findOneAndUpdate(
+      { _id: req.params.id, status: 'pending' },
+      { $set: { status: 'revoked' } },
+      { returnDocument: 'before' },
+    );
+    if (!invitation)
+      throw new WorkspaceError(409, 'This invitation is no longer pending.');
+    await audit('invitation.revoke', actor, invitation.email);
+    res.status(204).end();
+  });
+  router.patch('/team/members/:email/role', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const encodedEmail = Array.isArray(req.params.email)
+      ? req.params.email[0]
+      : req.params.email;
+    const target = normalizeEmail(encodedEmail);
+    if (!isValidEmail(target))
+      throw new WorkspaceError(422, 'Enter a valid account email.');
+    if (target === normalizeEmail(actor))
+      throw new WorkspaceError(
+        403,
+        'You cannot change your own role. Ask another Owner to make this change.',
+      );
+    const current = await users.findOne(
+      { emailNormalized: target },
+      { projection: { role: 1 } },
+    );
+    if (!current) throw new WorkspaceError(404, 'Team account not found.');
+    const requestedRole = req.body?.role;
+    const role =
+      typeof requestedRole === 'string' ? requestedRole : current.role;
+    if (!['owner', 'manager', 'editor', 'portfolio-editor'].includes(role))
+      throw new WorkspaceError(422, 'Choose a valid role.');
+    await ownerChange(
+      target,
+      actor,
+      {
+        role,
+        ...(typeof req.body?.memberId === 'string' && {
+          memberId: req.body.memberId,
+        }),
+      },
+      requestedRole ? 'member.role.change' : 'member.assignment.change',
+    );
+    res.status(204).end();
+  });
+  router.patch('/team/members/:email/status', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const encodedEmail = Array.isArray(req.params.email)
+      ? req.params.email[0]
+      : req.params.email;
+    const target = normalizeEmail(encodedEmail);
+    if (!isValidEmail(target))
+      throw new WorkspaceError(422, 'Enter a valid account email.');
+    if (target === normalizeEmail(actor))
+      throw new WorkspaceError(
+        403,
+        'You cannot suspend your own account. Ask another Owner to make this change.',
+      );
+    const status = req.body?.status;
+    if (status !== 'active' && status !== 'suspended')
+      throw new WorkspaceError(422, 'Choose active or suspended.');
+    await ownerChange(
+      target,
+      actor,
+      { status },
+      status === 'suspended' ? 'member.suspend' : 'member.reactivate',
+    );
+    res.status(204).end();
+  });
+  router.post('/team/sessions/revoke', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const id =
+      typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+    const session = await workspaceSessions.findOne({
+      _id: id,
+      replacedAt: { $exists: false },
+    });
+    if (!session)
+      throw new WorkspaceError(404, 'Session not found or already signed out.');
+    await workspaceSessions.deleteOne({ _id: id });
+    await audit('session.revoke', actor, session.email);
+    res.status(204).end();
+  });
+  router.post('/team/sessions/revoke-all', async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    const account = await verifyCurrentPassword(
+      actor,
+      req.body?.currentPassword,
+    );
+    await workspaceSessions.deleteMany({ email: account._id });
+    await audit('session.revoke-all', actor, account._id);
+    res.status(204).end();
+  });
   router.get('/editors', onlyOwner, async (_req, res) => {
-    const items = await workspaceAccounts
+    const items = await users
       .find({ role: 'editor' }, { projection: { _id: 1, memberId: 1 } })
       .toArray();
     res.json(
       items.map((item) => ({ email: item._id, memberId: item.memberId })),
     );
   });
-  router.post('/editors', onlyOwner, async (req, res) => {
-    const parsed = editorRequest.safeParse(req.body);
-    if (!parsed.success)
-      throw new WorkspaceError(
-        422,
-        'Choose an Editor, enter a valid email and use a password of at least 8 characters (up to 256 UTF-8 bytes).',
-      );
-    const { email, password, memberId } = parsed.data;
-    const { data } = await getData();
-    if (
-      !data.settings.team.some(
-        (item) => item.id === memberId && item.role === 'Editor',
-      )
-    )
-      throw new WorkspaceError(422, 'Save the team member as an Editor first.');
-    const passwordHash = await hashPassword(password);
-    try {
-      await workspaceAccounts.insertOne({
-        _id: email,
-        passwordHash,
-        memberId,
-        role: 'editor',
-        revision: 1,
-        createdAt: new Date(),
-      });
-    } catch (error) {
-      if (error instanceof MongoServerError && error.code === 11000)
-        throw new WorkspaceError(
-          409,
-          'This email or team member already has Studio access. Revoke the editor account first to replace it.',
-        );
-      throw error;
-    }
-    res.status(201).json({ email, memberId });
-  });
-  router.post('/editors/revoke', onlyOwner, async (req, res) => {
-    const email =
-      typeof req.body?.email === 'string' ? normalizeEmail(req.body.email) : '';
-    if (!isValidEmail(email))
-      throw new WorkspaceError(422, 'Enter a valid email.');
-    await workspaceAccounts.deleteOne({ _id: email, role: 'editor' });
-    // Session checks also require the account to still exist.
-    await workspaceSessions.deleteMany({ email, role: 'editor' });
-    res.status(204).end();
-  });
+  router.post('/editors', onlyOwner, (_req, res) =>
+    res.status(410).json({
+      message:
+        'Direct password assignment is disabled. Send a Team & Access invitation instead.',
+    }),
+  );
+  router.post('/editors/revoke', onlyOwner, (_req, res) =>
+    res.status(410).json({
+      message:
+        'Use Team & Access to suspend the member and revoke their sessions.',
+    }),
+  );
   router.use(
     (
       error: unknown,

@@ -2,10 +2,18 @@ import express, { type ErrorRequestHandler } from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import type { Db } from 'mongodb';
-import { ensureStudioIndexes, studioCollections } from './database.js';
+import {
+  ensureStudioIndexes,
+  migrateStudioUsers,
+  studioCollections,
+} from './database.js';
 import { photoRoutes } from './photos.js';
 import { websiteEnquiries } from './websiteEnquiries.js';
-import { workspaceAuth, type WorkspaceAuthOptions } from './workspaceAuth.js';
+import {
+  SessionAlreadyReplaced,
+  workspaceAuth,
+  type WorkspaceAuthOptions,
+} from './workspaceAuth.js';
 import { seedPhotoPlacements } from './seed.js';
 import type { PhotoStorage } from './services/cloudinary.js';
 import type { WorkspaceAccessOptions } from './workspaceAccess.js';
@@ -26,6 +34,8 @@ export async function createApp({
   const app = express();
   const collections = studioCollections(db);
   await ensureStudioIndexes(collections);
+  const migrated = await migrateStudioUsers(db, collections);
+  if (migrated) console.info('Studio accounts migrated:', migrated);
   await seedPhotoPlacements(collections.photos);
   const workspace = workspaceAuth(
     collections,
@@ -62,7 +72,7 @@ export async function createApp({
         res.status(403).end();
         return;
       }
-      res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+      res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, OPTIONS');
       res.set('Access-Control-Allow-Headers', 'Content-Type');
       res.status(204).end();
       return;
@@ -104,6 +114,15 @@ export async function createApp({
   const handleError: ErrorRequestHandler = (error, _req, res, next) => {
     if (res.headersSent) {
       next(error);
+      return;
+    }
+    if (error instanceof SessionAlreadyReplaced) {
+      res
+        .status(409)
+        .json({
+          message:
+            'This browser session has changed. Check which account is signed in and try again.',
+        });
       return;
     }
     if (error instanceof multer.MulterError) {

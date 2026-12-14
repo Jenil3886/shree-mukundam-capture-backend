@@ -224,7 +224,11 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.save'), settings }),
 ]);
 export type WorkspaceCommand = z.infer<typeof commandSchema>;
-export type Actor = { role: 'owner' } | { role: 'editor'; memberId: string };
+export type Actor =
+  | { role: 'owner' }
+  | { role: 'manager' }
+  | { role: 'portfolio-editor' }
+  | { role: 'editor'; memberId: string };
 export type CommandResult = { id?: string; clientId?: string };
 
 export class WorkspaceError extends Error {
@@ -330,6 +334,16 @@ export function applyCommand(
     throw new WorkspaceError(
       403,
       'Editors can only update their assigned deliveries.',
+    );
+  if (actor.role === 'portfolio-editor')
+    throw new WorkspaceError(
+      403,
+      'Portfolio Editor accounts cannot access Studio records.',
+    );
+  if (actor.role === 'manager' && command.type === 'settings.save')
+    throw new WorkspaceError(
+      403,
+      'Studio settings and team access require Owner permission.',
     );
   function apply(): CommandResult {
     switch (command.type) {
@@ -707,7 +721,8 @@ export function applyCommand(
 }
 
 export function viewFor(data: StudioData, actor: Actor): StudioData {
-  if (actor.role === 'owner') return data;
+  if (actor.role === 'owner' || actor.role === 'manager') return data;
+  if (actor.role === 'portfolio-editor') return blankWorkspace();
   const name = data.settings.team.find(
     (member) => member.id === actor.memberId && member.role === 'Editor',
   )?.name;

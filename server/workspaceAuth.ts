@@ -7,6 +7,11 @@ import {
 } from 'express';
 import type { ClientSession, MongoClient } from 'mongodb';
 import { workspaceRecords } from './workspaceRecords.js';
+import {
+  hasPermission,
+  normalizeRole,
+  rolePermissions,
+} from './permissions.js';
 import { withinLimit } from './authRateLimit.js';
 import type { StudioCollections, WorkspaceAccount } from './database.js';
 import {
@@ -26,6 +31,8 @@ const hashToken = (token: string) =>
   createHash('sha256').update(token).digest('hex');
 const invalidCredentials = { message: 'Invalid email or password.' };
 
+export class SessionAlreadyReplaced extends Error {}
+
 export interface WorkspaceAuthOptions {
   origin: string;
   studioOrigin?: string;
@@ -40,9 +47,10 @@ export function workspaceAuth(
   accessOptions: WorkspaceAccessOptions,
 ) {
   const {
-    workspaceAccounts: accounts,
+    users: accounts,
     workspaceSessions: sessions,
     workspaceData,
+    workspaceAudit,
     limits,
   } = collections;
   const router = Router();
@@ -53,19 +61,98 @@ export function workspaceAuth(
     sameSite,
     path: '/',
   } as const;
+  const sessionListeners = new Map<string, Set<Response>>();
+  function notifySessionChange(ids: string[]) {
+    for (const id of ids) {
+      for (const listener of sessionListeners.get(id) ?? []) {
+        listener.write('event: changed\ndata: {}\n\n');
+        listener.end();
+      }
+    }
+  }
+
   let dummyHash: Promise<string> | undefined;
-  function sessionId(req: Request) {
-    const token: unknown = req.cookies[cookie];
+  const audit = (
+    action: string,
+    target: string | undefined,
+    result: 'success' | 'failure',
+    actor?: string,
+  ) =>
+    workspaceAudit
+      .insertOne({ action, target, result, actor, timestamp: new Date() })
+      .catch(() => undefined);
+  const oldCookieNames = [
+    'studio',
+    '__Host-studio',
+    secure ? 'workspace' : '__Host-workspace',
+  ];
+  function sessionId(req: Request, name = cookie) {
+    const token: unknown = req.cookies[name];
     return typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token)
       ? hashToken(token)
       : undefined;
   }
 
-  async function activeRole(
-    account: Pick<WorkspaceAccount, 'role' | 'memberId'>,
+  function clearOldCookies(req: Request, res: Response) {
+    for (const name of oldCookieNames) {
+      if (req.cookies[name] !== undefined)
+        res.clearCookie(name, {
+          ...cookieOptions,
+          secure: secure || name.startsWith('__Host-'),
+        });
+    }
+  }
+
+  async function revokePresentedSessions(
+    req: Request,
     session?: ClientSession,
   ) {
-    if (account.role === 'owner') return { role: 'owner' as const };
+    const current = sessionId(req);
+    const alternate = sessionId(req, secure ? 'workspace' : '__Host-workspace');
+    const now = new Date();
+    if (current) {
+      const previous = await sessions.findOneAndUpdate(
+        {
+          _id: current,
+          expiresAt: { $gt: now },
+          replacedAt: { $exists: false },
+        },
+        { $set: { replacedAt: now } },
+        { session, returnDocument: 'before' },
+      );
+      // Retain the revoked row until its existing TTL so parallel replacements
+      // cannot both succeed or let a late logout clear the winning cookie.
+      if (
+        !previous &&
+        (await sessions.findOne(
+          {
+            _id: current,
+            expiresAt: { $gt: now },
+            replacedAt: { $exists: true },
+          },
+          { session, projection: { _id: 1 } },
+        ))
+      )
+        throw new SessionAlreadyReplaced();
+    }
+    if (alternate && alternate !== current)
+      await sessions.deleteOne({ _id: alternate }, { session });
+    return [current, alternate].filter((id): id is string => !!id);
+  }
+
+  function identity(account: WorkspaceAccount) {
+    return { email: account.emailNormalized, name: account.name };
+  }
+
+  async function activeRole(
+    account: Pick<WorkspaceAccount, 'role' | 'memberId' | 'status'>,
+    session?: ClientSession,
+  ) {
+    if (account.status === 'suspended') return undefined;
+    const role = normalizeRole(account.role);
+    if (!role) return undefined;
+    if (role === 'owner' || role === 'manager' || role === 'portfolio-editor')
+      return { role };
     const record = await workspaceData.findOne(
       { _id: 'studio' },
       { projection: { 'data.settings.team': 1 }, session },
@@ -83,8 +170,7 @@ export function workspaceAuth(
     account: WorkspaceAccount,
     session?: ClientSession,
   ) {
-    const previous = sessionId(req);
-    if (previous) await sessions.deleteOne({ _id: previous }, { session });
+    const replaced = await revokePresentedSessions(req, session);
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + sessionDuration);
     await sessions.insertOne(
@@ -94,21 +180,36 @@ export function workspaceAuth(
         accountRevision: account.revision,
         role: account.role,
         expiresAt,
+        createdAt: new Date(),
       },
       { session },
     );
-    return (res: Response) => {
+    const actor = await activeRole(account, session);
+    return (res: Response, status = 200) => {
+      res.once('finish', () => notifySessionChange(replaced));
+      clearOldCookies(req, res);
       res
+        .status(status)
         .cookie(cookie, token, { ...cookieOptions, maxAge: sessionDuration })
-        .json({ authenticated: true, role: account.role, expiresAt });
+        .json({
+          authenticated: true,
+          ...identity(account),
+          role: actor?.role ?? account.role,
+          permissions: actor ? rolePermissions[actor.role] : [],
+          expiresAt,
+        });
     };
   }
 
-  const requireWorkspace: RequestHandler = async (req, res, next) => {
+  const requireSession: RequestHandler = async (req, res, next) => {
     const id = sessionId(req);
     const session =
       id &&
-      (await sessions.findOne({ _id: id, expiresAt: { $gt: new Date() } }));
+      (await sessions.findOne({
+        _id: id,
+        expiresAt: { $gt: new Date() },
+        replacedAt: { $exists: false },
+      }));
     const account =
       session &&
       (await accounts.findOne(
@@ -116,30 +217,56 @@ export function workspaceAuth(
           _id: session.email,
           revision: session.accountRevision,
           role: session.role ?? 'owner',
+          status: { $ne: 'suspended' },
         },
-        { projection: { role: 1, memberId: 1 } },
+        {
+          projection: {
+            role: 1,
+            memberId: 1,
+            status: 1,
+            emailNormalized: 1,
+            name: 1,
+          },
+        },
       ));
     const actor = account ? await activeRole(account) : undefined;
-    if (!session || !actor) {
+    if (!session || !account || !actor) {
       res.status(401).json({ message: 'Studio sign-in required.' });
       return;
     }
     res.locals.workspaceActor = { ...actor, email: session.email };
+    res.locals.currentSessionId = session._id;
     res.locals.ownerSession = {
       authenticated: true,
+      ...identity(account),
       role: actor.role,
+      permissions: rolePermissions[actor.role],
       expiresAt: session.expiresAt,
     };
     next();
   };
 
-  const requireOwner: RequestHandler = (req, res, next) =>
-    requireWorkspace(req, res, (error?: unknown) => {
+  const requireWorkspace: RequestHandler = (req, res, next) =>
+    requireSession(req, res, (error?: unknown) => {
       if (error) return next(error);
-      if (res.locals.workspaceActor.role !== 'owner') {
-        res
-          .status(403)
-          .json({ message: 'Only the Studio Owner can edit photos.' });
+      if (!hasPermission(res.locals.workspaceActor.role, 'studio.read')) {
+        res.status(403).json({
+          message:
+            'This account has portfolio access only. Open the public portfolio editor.',
+        });
+        return;
+      }
+      next();
+    });
+
+  const requireOwner: RequestHandler = (req, res, next) =>
+    requireSession(req, res, (error?: unknown) => {
+      if (error) return next(error);
+      if (!hasPermission(res.locals.workspaceActor.role, 'portfolio.write')) {
+        res.status(403).json({
+          message:
+            'Your account does not have permission to edit portfolio photos.',
+        });
         return;
       }
       next();
@@ -213,7 +340,7 @@ export function workspaceAuth(
         return;
       }
 
-      const owner = await accounts.findOne({ _id: email });
+      const owner = await accounts.findOne({ emailNormalized: email });
       if (!dummyHash) {
         dummyHash = hashPassword(randomBytes(32).toString('base64url')).catch(
           (error) => {
@@ -228,35 +355,110 @@ export function workspaceAuth(
         password,
       );
       const actor = match && owner ? await activeRole(owner) : undefined;
-      if (!actor || !owner || (ownerOnly && actor.role !== 'owner')) {
+      if (
+        !actor ||
+        !owner ||
+        owner.status === 'suspended' ||
+        (ownerOnly && !hasPermission(actor.role, 'portfolio.write'))
+      ) {
+        await audit('auth.login', email || undefined, 'failure');
         res.status(401).json(invalidCredentials);
         return;
       }
 
-      const respond = await prepareSession(req, owner);
+      const respond = await client.withSession((transaction) =>
+        transaction.withTransaction(() =>
+          prepareSession(req, owner, transaction),
+        ),
+      );
+      await audit('auth.login', email, 'success', email);
       respond(res);
     });
 
     sessionRouter.get(
       '/session',
-      ownerOnly ? requireOwner : requireWorkspace,
+      ownerOnly ? requireOwner : requireSession,
       (_req, res) => {
         res.json(res.locals.ownerSession);
       },
     );
 
+    sessionRouter.get('/session/changes', requireSession, (_req, res) => {
+      const id: string = res.locals.currentSessionId;
+      const listeners = sessionListeners.get(id) ?? new Set<Response>();
+      listeners.add(res);
+      sessionListeners.set(id, listeners);
+      res.set({
+        'Content-Type': 'text/event-stream',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders();
+      res.write(': connected\n\n');
+      const heartbeat = setInterval(
+        () => res.write(': keep-alive\n\n'),
+        15_000,
+      );
+      res.on('close', () => {
+        clearInterval(heartbeat);
+        listeners.delete(res);
+        if (!listeners.size) sessionListeners.delete(id);
+      });
+    });
+
     sessionRouter.post('/logout', async (req, res) => {
       const id = sessionId(req);
-      if (id) await sessions.deleteOne({ _id: id });
+      if (id) {
+        const session = await sessions.findOne(
+          { _id: id },
+          { projection: { email: 1 } },
+        );
+        await audit('auth.logout', session?.email, 'success', session?.email);
+      }
+      const revoked = await revokePresentedSessions(req);
+      res.once('finish', () => notifySessionChange(revoked));
+      clearOldCookies(req, res);
       res.clearCookie(cookie, cookieOptions).status(204).end();
     });
+    sessionRouter.post(
+      '/sessions/revoke-all',
+      requireSession,
+      async (req, res) => {
+        const email = String(res.locals.workspaceActor.email);
+        const account = await accounts.findOne({ _id: email });
+        const password =
+          typeof req.body?.currentPassword === 'string'
+            ? req.body.currentPassword
+            : '';
+        if (
+          !account ||
+          !(await checkPassword(account.passwordHash, password))
+        ) {
+          res.status(403).json({
+            message: 'Enter your current password to sign out all devices.',
+          });
+          return;
+        }
+        const revoked = await sessions
+          .find({ email }, { projection: { _id: 1 } })
+          .toArray();
+        await sessions.deleteMany({ email });
+        res.once('finish', () =>
+          notifySessionChange(revoked.map(({ _id }) => _id)),
+        );
+        await audit('session.revoke-all', email, 'success', email);
+        clearOldCookies(req, res);
+        res.clearCookie(cookie, cookieOptions).status(204).end();
+      },
+    );
     return sessionRouter;
   }
 
   router.use(sessionRoutes(false));
 
   router.use(requireWorkspace);
-  router.use(workspaceRecords(collections));
+  router.use(
+    workspaceRecords(collections, { ...accessOptions, studioOrigin }, client),
+  );
   router.use((_req, res) => {
     res
       .status(404)
@@ -264,5 +466,5 @@ export function workspaceAuth(
   });
   const portfolio = Router();
   portfolio.use(protectOrigin(origin), sessionRoutes(true));
-  return { router, portfolio, requireOwner };
+  return { router, portfolio, requireOwner, requireWorkspace };
 }

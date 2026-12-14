@@ -11,8 +11,6 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
-    "studio:owner": "node --env-file-if-exists=.env --import tsx server/studioOwner.ts",
-    "studio:owner:reset": "node --env-file-if-exists=.env --import tsx server/studioOwner.ts --reset-password",
     "test": "node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {

@@ -102,11 +102,14 @@ const smtp = smtpUrl
     })
   : undefined;
 const emailFrom = env.SMTP_FROM?.trim();
-const bootstrapEmail = normalizeEmail(env.STUDIO_BOOTSTRAP_OWNER_EMAIL ?? '');
-if (bootstrapEmail && !isValidEmail(bootstrapEmail)) {
-  throw new Error(
-    'STUDIO_BOOTSTRAP_OWNER_EMAIL must be a valid email address.',
-  );
+const adminEmails = new Set(
+  (env.STUDIO_ADMIN_EMAILS ?? '')
+    .split(',')
+    .map(normalizeEmail)
+    .filter(Boolean),
+);
+if ([...adminEmails].some((email) => !isValidEmail(email))) {
+  throw new Error('STUDIO_ADMIN_EMAILS must contain valid email addresses.');
 }
 const storage =
   env.CLOUDINARY_CLOUD_NAME &&
@@ -133,7 +136,7 @@ try {
   const app = await createApp({
     db: client.db(databaseName),
     workspaceAccess: {
-      bootstrapEmail: bootstrapEmail || undefined,
+      adminEmails,
       mail:
         smtp && emailFrom
           ? {
