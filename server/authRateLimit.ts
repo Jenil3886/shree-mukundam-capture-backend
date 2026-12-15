@@ -4,14 +4,17 @@ import type { StudioCollections } from './database.js';
 
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
-const minute = 60_000;
+const window = 15 * 60_000;
+
+export function rateLimitRetryAfter() {
+  return String(Math.ceil((window - (Date.now() % window)) / 1_000));
+}
 
 export async function withinLimit(
   limits: StudioCollections['limits'],
   key: string,
   max: number,
 ) {
-  const window = 15 * minute;
   const bucket = Math.floor(Date.now() / window);
   const id = hash(`${bucket}:${key}`);
   const update = {

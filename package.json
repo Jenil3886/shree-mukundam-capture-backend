@@ -5,13 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "node --env-file-if-exists=.env --watch --import tsx server/index.ts",
+    "dev:stack": "node scripts/dev-stack.mjs",
     "start": "NODE_ENV=production node --env-file-if-exists=.env build/server/index.js",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:auth-browser": "node --import tsx scripts/verify-auth-browser.mjs"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",

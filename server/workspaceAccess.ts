@@ -1,11 +1,11 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import {
   MongoServerError,
   type ClientSession,
   type MongoClient,
 } from 'mongodb';
-import { withinLimit } from './authRateLimit.js';
+import { rateLimitRetryAfter, withinLimit } from './authRateLimit.js';
 import type { StudioCollections, WorkspaceAccount } from './database.js';
 import {
   hashPassword,
@@ -121,6 +121,7 @@ export function workspaceAccessRoutes(
       ))
     ) {
       res
+        .set('Retry-After', rateLimitRetryAfter())
         .status(429)
         .json({ message: 'Too many attempts. Try again shortly.' });
       return;
@@ -351,8 +352,7 @@ export function workspaceAccessRoutes(
 
   for (const purpose of ['setup', 'reset'] as const) {
     router.post(`/${purpose}/request`, async (req, res) => {
-      const requestId = randomUUID();
-      res.set('X-Request-Id', requestId);
+      const requestId: string = res.locals.requestId;
       const email =
         typeof req.body?.email === 'string'
           ? normalizeEmail(req.body.email)
@@ -370,7 +370,10 @@ export function workspaceAccessRoutes(
           12,
         ))
       ) {
-        res.status(429).json(rateLimited);
+        res
+          .set('Retry-After', rateLimitRetryAfter())
+          .status(429)
+          .json(rateLimited);
         return;
       }
       if (purpose === 'setup') {
@@ -405,7 +408,11 @@ export function workspaceAccessRoutes(
           purpose,
           event: 'address-rate-limited',
         });
-        if (purpose === 'setup') res.status(429).json(rateLimited);
+        if (purpose === 'setup')
+          res
+            .set('Retry-After', rateLimitRetryAfter())
+            .status(429)
+            .json(rateLimited);
         else res.status(202).json(confirmed);
         return;
       }
@@ -450,7 +457,7 @@ export function workspaceAccessRoutes(
         )
       )
         return true;
-      res.status(429).json({
+      res.set('Retry-After', rateLimitRetryAfter()).status(429).json({
         message:
           'Too many attempts. Please wait 15 minutes before trying again.',
       });

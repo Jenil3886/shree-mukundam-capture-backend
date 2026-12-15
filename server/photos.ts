@@ -74,6 +74,11 @@ export function photoRoutes(
       );
   });
 
+  router.use((req, res, next) => {
+    if (req.method === 'PUT') res.set('Cache-Control', 'no-store');
+    next();
+  });
+
   router.put('/:id', requireOwner, multipart, async (req, res) => {
     const id = req.params.id;
     if (typeof id !== 'string' || !placementIds.has(id)) {

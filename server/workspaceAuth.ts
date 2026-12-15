@@ -12,7 +12,7 @@ import {
   normalizeRole,
   rolePermissions,
 } from './permissions.js';
-import { withinLimit } from './authRateLimit.js';
+import { rateLimitRetryAfter, withinLimit } from './authRateLimit.js';
 import type { StudioCollections, WorkspaceAccount } from './database.js';
 import {
   workspaceAccessRoutes,
@@ -38,11 +38,18 @@ export interface WorkspaceAuthOptions {
   studioOrigin?: string;
   secure: boolean;
   sameSite: 'lax' | 'none';
+  portfolioOnStudioOrigin?: boolean;
 }
 
 export function workspaceAuth(
   collections: StudioCollections,
-  { origin, studioOrigin, secure, sameSite }: WorkspaceAuthOptions,
+  {
+    origin,
+    studioOrigin,
+    secure,
+    sameSite,
+    portfolioOnStudioOrigin,
+  }: WorkspaceAuthOptions,
   client: MongoClient,
   accessOptions: WorkspaceAccessOptions,
 ) {
@@ -61,10 +68,16 @@ export function workspaceAuth(
     sameSite,
     path: '/',
   } as const;
-  const sessionListeners = new Map<string, Set<Response>>();
+  const sessionListeners = new Map<
+    string,
+    {
+      responses: Set<Response>;
+      heartbeat?: ReturnType<typeof setTimeout>;
+    }
+  >();
   function notifySessionChange(ids: string[]) {
     for (const id of ids) {
-      for (const listener of sessionListeners.get(id) ?? []) {
+      for (const listener of sessionListeners.get(id)?.responses ?? []) {
         listener.write('event: changed\ndata: {}\n\n');
         listener.end();
       }
@@ -201,8 +214,7 @@ export function workspaceAuth(
     };
   }
 
-  const requireSession: RequestHandler = async (req, res, next) => {
-    const id = sessionId(req);
+  async function resolveSession(id: string | undefined) {
     const session =
       id &&
       (await sessions.findOne({
@@ -230,10 +242,18 @@ export function workspaceAuth(
         },
       ));
     const actor = account ? await activeRole(account) : undefined;
-    if (!session || !account || !actor) {
+    return session && account && actor
+      ? { session, account, actor }
+      : undefined;
+  }
+
+  const requireSession: RequestHandler = async (req, res, next) => {
+    const resolved = await resolveSession(sessionId(req));
+    if (!resolved) {
       res.status(401).json({ message: 'Studio sign-in required.' });
       return;
     }
+    const { session, account, actor } = resolved;
     res.locals.workspaceActor = { ...actor, email: session.email };
     res.locals.currentSessionId = session._id;
     res.locals.ownerSession = {
@@ -272,14 +292,16 @@ export function workspaceAuth(
       next();
     });
 
-  function protectOrigin(allowedOrigin: string | undefined): RequestHandler {
+  function protectOrigin(
+    ...allowedOrigins: (string | undefined)[]
+  ): RequestHandler {
     return (req, res, next) => {
       res.set('Cache-Control', 'no-store');
       if (
         req.method !== 'GET' &&
         req.method !== 'HEAD' &&
-        (!allowedOrigin ||
-          req.get('Origin') !== allowedOrigin ||
+        (!req.get('Origin') ||
+          !allowedOrigins.includes(req.get('Origin')) ||
           !req.is('application/json'))
       ) {
         res
@@ -323,6 +345,7 @@ export function workspaceAuth(
         ))
       ) {
         res
+          .set('Retry-After', rateLimitRetryAfter())
           .status(429)
           .json({ message: 'Too many attempts. Try again in a few minutes.' });
         return;
@@ -335,6 +358,7 @@ export function workspaceAuth(
 
       if (!(await withinLimit(limits, `workspace-login-email:${email}`, 8))) {
         res
+          .set('Retry-After', rateLimitRetryAfter())
           .status(429)
           .json({ message: 'Too many attempts. Try again in a few minutes.' });
         return;
@@ -383,27 +407,48 @@ export function workspaceAuth(
       },
     );
 
-    sessionRouter.get('/session/changes', requireSession, (_req, res) => {
-      const id: string = res.locals.currentSessionId;
-      const listeners = sessionListeners.get(id) ?? new Set<Response>();
-      listeners.add(res);
-      sessionListeners.set(id, listeners);
-      res.set({
-        'Content-Type': 'text/event-stream',
-        'X-Accel-Buffering': 'no',
-      });
-      res.flushHeaders();
-      res.write(': connected\n\n');
-      const heartbeat = setInterval(
-        () => res.write(': keep-alive\n\n'),
-        15_000,
-      );
-      res.on('close', () => {
-        clearInterval(heartbeat);
-        listeners.delete(res);
-        if (!listeners.size) sessionListeners.delete(id);
-      });
-    });
+    sessionRouter.get(
+      '/session/changes',
+      ownerOnly ? requireOwner : requireSession,
+      (_req, res) => {
+        const id: string = res.locals.currentSessionId;
+        const existing = sessionListeners.get(id);
+        const group = existing ?? { responses: new Set<Response>() };
+        if (!existing) sessionListeners.set(id, group);
+        group.responses.add(res);
+        res.set({
+          'Content-Type': 'text/event-stream',
+          'X-Accel-Buffering': 'no',
+        });
+        res.flushHeaders();
+        res.write('event: heartbeat\ndata: {}\n\n');
+        async function check() {
+          if (!group.responses.size) return;
+          try {
+            if (!(await resolveSession(id))) {
+              notifySessionChange([id]);
+              return;
+            }
+            for (const listener of group.responses) {
+              listener.write('event: heartbeat\ndata: {}\n\n');
+            }
+          } catch {
+            for (const listener of group.responses) listener.end();
+            return;
+          }
+          if (group.responses.size)
+            group.heartbeat = setTimeout(() => void check(), 15_000);
+        }
+        if (!existing) group.heartbeat = setTimeout(() => void check(), 15_000);
+        res.on('close', () => {
+          group.responses.delete(res);
+          if (!group.responses.size) {
+            clearTimeout(group.heartbeat);
+            sessionListeners.delete(id);
+          }
+        });
+      },
+    );
 
     sessionRouter.post('/logout', async (req, res) => {
       const id = sessionId(req);
@@ -465,6 +510,9 @@ export function workspaceAuth(
       .json({ message: 'This Studio endpoint is not implemented.' });
   });
   const portfolio = Router();
-  portfolio.use(protectOrigin(origin), sessionRoutes(true));
+  portfolio.use(
+    protectOrigin(origin, portfolioOnStudioOrigin ? studioOrigin : undefined),
+    sessionRoutes(true),
+  );
   return { router, portfolio, requireOwner, requireWorkspace };
 }

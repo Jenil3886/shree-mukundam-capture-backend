@@ -1,82 +1,25 @@
 # Shree Mukundam Capture API
 
-Use Node.js 24 LTS (pinned to 24.24.0 with `.node-version`) and npm. Copy
-`.env.example` to `.env`, start MongoDB or configure an Atlas database, then run
-`npm ci` and `npm run dev`. The API listens on `0.0.0.0` at
-`http://localhost:3001/api` by default. `GET /healthz` pings MongoDB and returns
-200 only while the database is reachable. Start the frontend
-separately. Set `SITE_ORIGIN` for the public portfolio and `STUDIO_ORIGIN` for
-the private Studio app. The local defaults are `http://localhost:5175` and
-`http://localhost:5181` respectively. Use `localhost` for both frontends and the API.
+Use the Node.js version pinned in `.node-version`. Install dependencies in
+each of the three sibling repositories with `npm ci`. In this API repository,
+copy `.env.example` to `.env` and configure a development MongoDB replica set
+or dedicated Atlas development database. Start all three services with:
 
-- `MONGODB_URI` and `MONGODB_DB` select the database. Its user needs read and
-  write access and permission to create collections and indexes.
-- `SMTP_URL` and `SMTP_FROM` configure a mail provider and verified sender.
-  Use `smtps://USER:PASSWORD@HOST:465` or `smtp://USER:PASSWORD@HOST:587`.
-  URL-encode credentials and disable sign-in link rewriting so the fragment
-  is preserved. Links expire after 20 minutes and work once.
-- Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and
-  `CLOUDINARY_API_SECRET` for your Cloudinary product environment.
+```sh
+npm run dev:stack
+```
 
-In production, run `npm run build` followed by `npm start`. Terminate TLS at
-the hosting platform or reverse proxy. Serve the frontend and API on the same
-HTTPS site, using either a reverse proxy for `/api` or same-site subdomains.
-The API uses a host-only Secure session cookie and accepts credentials from
-the configured frontend origins. Set `STUDIO_ORIGIN` explicitly for the private
-Studio app in production. Configure `TRUST_PROXY_HOPS` only when the
-proxy replaces incoming forwarding headers.
+Open [Studio](http://localhost:5181/studio/login) or the
+[public portfolio](http://localhost:5175/). The API runs at
+`http://127.0.0.1:3001` and `GET /healthz` checks MongoDB. Each service also
+supports `npm run dev` from its own directory. Vite dev and preview proxy
+relative `/api` requests to the API. Use `localhost` for both browser URLs and
+the configured origin allowlists.
 
-## Render Node Web Service
-
-Create a Node Web Service for this repository. Set:
-
-- Build Command: `npm ci --include=dev && npm run build`
-- Start Command: `npm start`
-- Environment: `NODE_ENV=production`
-- Health Check Path: `/healthz`
-
-The project’s `.npmrc` includes the TypeScript compiler and type definitions
-when npm installs dependencies with `NODE_ENV=production`. If a build fails
-with `TS2688` for `node`, check that Render runs the build command above from
-the backend directory containing `package.json` and `.npmrc`.
-
-Node is pinned to 24.24.0, a Render-supported LTS release, and `npm start`
-serves the compiled `build/server/index.js`. Render provides `PORT`; the server
-binds to `0.0.0.0`. Set these required variables in Render:
-
-- `MONGODB_URI`: MongoDB Atlas URI with access from Render's outbound IP range.
-- `MONGODB_DB`: production database name.
-- `SITE_ORIGIN`: exact HTTPS public website origin.
-- `STUDIO_ORIGIN`: exact HTTPS Studio origin.
-
-`TRUST_PROXY_HOPS=1` is appropriate for Render's proxy. `SESSION_COOKIE_SAME_SITE=lax`
-works when the Studio and API use the same site (for example, `studio.example.com`
-and `api.example.com`) or a same-origin `/api` reverse proxy. If they are on
-different registrable domains, set `SESSION_COOKIE_SAME_SITE=none`; Secure cookies
-then require HTTPS. Browsers may block third-party cookies even with `SameSite=None`,
-so a same-site custom API domain or reverse proxy is the reliable deployment shape.
-Both frontends send `credentials: 'include'`. Set both `VITE_API_BASE_URL`
-values to the same API host plus `/api`, for example
-`https://api.example.com/api`, so the browser can share its host-only cookie.
-Set `VITE_STUDIO_URL` on the public frontend and `VITE_PORTFOLIO_URL` in Studio
-to the corresponding HTTPS origins for setup and recovery. CORS allows the
-configured origins. Only the Studio origin can make cross-origin workspace
-requests. For account switching across both apps, point both frontends to
-the same API host so they share its host-only cookie. Separate proxy hosts
-have separate cookie jars and cannot share the browser session.
-Authenticated tabs recheck on a session change event, with polling and
-focus checks as fallback. Keep the API session event streams unbuffered
-when using a reverse proxy.
-
-`SMTP_URL` and `SMTP_FROM` enable first-time setup and password recovery.
-`SMTP_FROM` must be a verified sender. On
-Render Free, choose a provider that supports STARTTLS on port 2525 and set
-`SMTP_URL=smtp://USER:PASSWORD@SMTP_HOST:2525`. Paid services can also use
-`smtp://USER:PASSWORD@SMTP_HOST:587` (STARTTLS) or
-`smtps://USER:PASSWORD@SMTP_HOST:465` (implicit TLS). Render blocks port 25.
-Use URL-encoded credentials and turn off click tracking for access emails so
-the link fragment reaches the Studio directly. Existing Studio email/password
-sign-in works without SMTP. Cloudinary variables enable persistent photo uploads.
+See the [authentication and API architecture](AUTHENTICATION-ARCHITECTURE.md)
+for local configuration, diagnostics and security boundaries. Use the
+[first-party Studio deployment guide](RENDER-SAME-ORIGIN.md) for Render build,
+environment and rollback settings.
 
 ## Studio setup and accounts
 
@@ -106,36 +49,16 @@ The retired magic-link sessions and links are no longer read by the backend.
 
 ### Render settings
 
-Set `STUDIO_ADMIN_EMAILS=gajerajenil08@gmail.com` on the backend service.
-The backend reads this allowlist at startup. Locally, an inherited variable
-takes precedence over `.env`. Restart the local backend after editing either.
-On Render, a service-level value takes precedence over linked environment
-groups. Apply the new value with a deploy. The old
-`STUDIO_BOOTSTRAP_OWNER_EMAIL` setting is retired.
+Set `STUDIO_ADMIN_EMAILS` to the existing approved address before initial
+setup. The API reads the allowlist at startup and inherited variables take
+precedence over `.env`. The old `STUDIO_BOOTSTRAP_OWNER_EMAIL` setting is retired.
 
-Setup checks the complete address after trimming whitespace and lowercasing.
-Unauthorised addresses return an error before SMTP is called. Setup success
-means SMTP accepted the message. Check the provider logs or inbox to confirm
-delivery. The response's `X-Request-Id` correlates with backend events such as
-`setup-address-rejected`, `smtp-accepted`, or `smtp-send-failed`.
-
-Keep the existing `MONGODB_URI` and `MONGODB_DB` for the intended database.
-MongoDB Atlas or a MongoDB replica set with transactions is required.
-Set `NODE_ENV=production`, `HOST=0.0.0.0` and `TRUST_PROXY_HOPS=1`.
-Render provides `PORT`. Use the exact deployed HTTPS origins for
-`STUDIO_ORIGIN` and `SITE_ORIGIN`. Set `SMTP_URL` and `SMTP_FROM` using
-your mail provider’s credentials and verified sender address.
-
-Set `SESSION_COOKIE_SAME_SITE=lax` for same-site deployments or `none`
-when the browser must send cookies cross-site. Prefer frontends and API on
-the same site for compatibility with browsers that block third-party cookies.
-Set both frontend builds’ `VITE_API_BASE_URL` to the shared HTTPS backend URL
-ending in `/api`. Set the public frontend’s `VITE_STUDIO_URL` to the Studio
-origin, and Studio’s `VITE_PORTFOLIO_URL` to the public origin.
-
-Deploy the backend and Studio changes together so the new sign-in screen can
-read bootstrap status. The public editor uses the same accounts and sessions
-through `/api/studio`. Its photo mutations require portfolio write permission.
+Setup checks the full address after trimming and lowercasing. An unauthorized
+address is rejected before any mail request. A successful response means the
+mail provider accepted the message. Use the response’s `X-Request-ID` to
+correlate `setup-address-rejected`, `smtp-accepted` or `smtp-send-failed` events
+in service logs. For environment values and mail provider settings, see the
+[first-party Studio deployment guide](RENDER-SAME-ORIGIN.md).
 
 ## Studio business records
 

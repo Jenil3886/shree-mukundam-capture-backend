@@ -1,3 +1,5 @@
+import { access } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { MongoClient } from 'mongodb';
 import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
@@ -126,12 +128,33 @@ if (!storage) console.warn('Portfolio photo uploads require Cloudinary.');
 if (!smtp || !emailFrom)
   console.warn('Studio setup and password recovery require SMTP.');
 
-const client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 5000 });
+const hostedFrontendRoot = env.HOSTED_FRONTENDS_DIR?.trim();
+const hostedFrontends = hostedFrontendRoot
+  ? {
+      studio: resolve(hostedFrontendRoot, 'studio'),
+      portfolio: resolve(hostedFrontendRoot, 'portfolio'),
+    }
+  : undefined;
+
+if (hostedFrontends && sameSite !== 'lax') {
+  throw new Error('Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.');
+}
+const client = new MongoClient(mongoUri, {
+  serverSelectionTimeoutMS: 5000,
+  connectTimeoutMS: 5000,
+});
 let server:
   ReturnType<Awaited<ReturnType<typeof createApp>>['listen']> | undefined;
 let shuttingDown = false;
 
 try {
+  if (hostedFrontends) {
+    await Promise.all(
+      Object.values(hostedFrontends).map((directory) =>
+        access(resolve(directory, 'index.html')),
+      ),
+    );
+  }
   await client.connect();
   const app = await createApp({
     db: client.db(databaseName),
@@ -162,6 +185,7 @@ try {
     },
     storage,
     trustProxy,
+    hostedFrontends,
   });
 
   server = app.listen(port, host, () => {
@@ -191,8 +215,11 @@ async function shutdown(signal: string) {
     await client.close();
     return;
   }
+  const closing = server;
+  const deadline = setTimeout(() => closing.closeAllConnections(), 5_000);
+  deadline.unref();
   await new Promise<void>((resolve) => {
-    server!.close((error) => {
+    closing.close((error) => {
       if (error) {
         console.error('HTTP server did not close cleanly.');
         process.exitCode = 1;
@@ -200,6 +227,7 @@ async function shutdown(signal: string) {
       resolve();
     });
   });
+  clearTimeout(deadline);
   await client.close();
 }
 

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Router } from 'express';
 import { MongoServerError } from 'mongodb';
 import { z } from 'zod';
-import { withinLimit } from './authRateLimit.js';
+import { rateLimitRetryAfter, withinLimit } from './authRateLimit.js';
 import type { StudioCollections } from './database.js';
 import { blankWorkspace } from './workspaceCommands.js';
 import { today, uid } from './workspaceModel.js';
@@ -42,7 +42,7 @@ export function websiteEnquiries(
       return;
     }
     if (!(await withinLimit(limits, `website-enquiry:${req.ip}`, 20))) {
-      res.status(429).json({
+      res.set('Retry-After', rateLimitRetryAfter()).status(429).json({
         message:
           'Too many submissions. Please wait a few minutes and try again.',
       });
