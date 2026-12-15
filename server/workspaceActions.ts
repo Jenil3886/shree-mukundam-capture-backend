@@ -21,9 +21,11 @@ export function nextDocumentNumber(
     'Estimate / Quotation': 'estimatePrefix',
     'Booking Order Form': 'orderPrefix',
     'Final Bill': 'billPrefix',
+    'Client Statement': 'billPrefix',
     'Payment Receipt': 'receiptPrefix',
   } as const;
-  const prefix = data.settings[field[kind]];
+  const prefix =
+    kind === 'Client Statement' ? 'STMT-' : data.settings[field[kind]];
   const used = new Set([
     ...data.documents.map((doc) => doc.number),
     ...data.quotes.map((quote) => quote.number),
@@ -105,7 +107,7 @@ export function acceptQuote(
     deliverables: v.deliverables.map((name, index) => ({
       id: v.deliverableSelections?.[index]?.id ?? uid(),
       name,
-      owner: data.settings.team[0]?.name ?? '',
+      owner: '',
       due: '',
       selected: 0,
       stage: 'In editing',

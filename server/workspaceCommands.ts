@@ -10,6 +10,7 @@ import {
   allShoots,
   dateLabel,
   expensesPaid,
+  paymentRows,
   netReceived,
   outstanding,
   overlap,
@@ -230,6 +231,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('expense.create'),
+    reference: z.string().trim().max(300).optional(),
     bookingId: z.union([id, z.literal('')]),
     vendor: required,
     category: required,
@@ -322,16 +324,14 @@ function issueBill(data: StudioData, b: Booking) {
     deliverables: b.deliverables.map((d) => d.name),
     total: b.total,
     received: paid,
-    rows: data.payments
-      .filter((p) => p.bookingId === b.id)
-      .map((p) => ({
-        label: p.kind,
-        value: p.amount,
-        receiptNumber: data.documents.find((doc) => doc.id === p.receiptId)
-          ?.number,
-        date: p.date,
-        method: p.mode,
-      })),
+    rows: paymentRows(data, b.id).map((p) => ({
+      label: p.kind,
+      value: p.amount,
+      receiptNumber: data.documents.find((doc) => doc.id === p.receiptId)
+        ?.number,
+      date: p.date,
+      method: p.mode,
+    })),
     note: outstanding(data, b) === 0 ? 'Paid in full' : 'Balance due',
     bookingId: b.id,
     estimateId: b.estimateId,
@@ -592,10 +592,14 @@ export function applyCommand(
         );
         if (
           command.crew.some(
-            (name) => !next.settings.team.some((t) => t.name === name),
+            (name) =>
+              !next.settings.team.some(
+                (t) =>
+                  t.name === name && (!t.inactive || shoot.crew.includes(name)),
+              ),
           )
         )
-          reject('Choose crew members from Studio Settings.');
+          reject('Choose active crew from Team Members.');
         const crew = [...new Set(command.crew)];
         checkCrew(next, { ...shoot, crew });
         shoot.crew = crew;
@@ -630,7 +634,11 @@ export function applyCommand(
         }
         if (
           command.owner &&
-          !next.settings.team.some((t) => t.name === command.owner)
+          !next.settings.team.some(
+            (t) =>
+              t.name === command.owner &&
+              (!t.inactive || item.owner === command.owner),
+          )
         )
           reject('Choose an owner from the Studio team.');
         const step = stages.indexOf(command.stage) - stages.indexOf(item.stage);
@@ -678,6 +686,7 @@ export function applyCommand(
           id: uid(),
           bookingId: command.bookingId,
           vendor: command.vendor,
+          ...(command.reference && { reference: command.reference }),
           category: command.category,
           total: command.total,
           transactions: [],

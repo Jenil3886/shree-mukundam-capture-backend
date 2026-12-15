@@ -442,6 +442,19 @@ it('sets up an Owner, accepts a role invitation once, and enforces role boundari
     assert.equal(
       (
         await call(
+          '/workspace/audit?page=1',
+          undefined,
+          managerCookie,
+          studioOrigin,
+          'GET',
+        )
+      ).status,
+      403,
+    );
+
+    assert.equal(
+      (
+        await call(
           '/workspace/records',
           undefined,
           managerCookie,
@@ -761,6 +774,15 @@ it('sets up an Owner, accepts a role invitation once, and enforces role boundari
       'unconfigured browser origins must be rejected',
     );
 
+    const readLog = (query: string) =>
+      call(
+        '/workspace/audit?' + query,
+        undefined,
+        ownerCookie,
+        studioOrigin,
+        'GET',
+      );
+    assert.equal((await readLog('page=0&size=500')).status, 400);
     const auditResponse = await call(
       '/workspace/audit',
       undefined,
@@ -774,6 +796,46 @@ it('sets up an Owner, accepts a role invitation once, and enforces role boundari
     assert.ok(audit.some((event) => event.action === 'invitation.accept'));
     assert.ok(audit.some((event) => event.action === 'member.suspend'));
 
+    const history = db.collection('workspaceAudit');
+    await history.insertMany(
+      Array.from({ length: 31 }, (_, i) => ({
+        actor: 'test' + i + '@example.test',
+        result: i % 2 ? 'success' : 'failure',
+        action: 'auth.login',
+        timestamp: new Date('2020-05-15T00:00:00Z'),
+        secret: randomUUID(),
+      })),
+    );
+    await history.insertOne({
+      category: 'business',
+      action: 'billing.collect',
+      result: 'success',
+      timestamp: new Date('2020-05-15T00:00:00Z'),
+    });
+    const range = 'from=2020-05-15T00:00:00Z&until=2020-05-16T00:00:00Z';
+    const log = await (await readLog(range + '&page=2&size=10')).json();
+    assert.deepEqual(
+      [log.total, log.success, log.failure, log.items.length],
+      [31, 15, 16, 10],
+    );
+    assert.equal(log.items[0].actor, 'test20@example.test');
+    assert.equal(log.items[0].label, 'Failed login attempt');
+    assert.ok(!('secret' in log.items[0]));
+    assert.equal(
+      (
+        await (
+          await readLog(
+            range + '&q=failed%20login&status=failure&action=auth.login',
+          )
+        ).json()
+      ).total,
+      16,
+    );
+    assert.equal((await (await readLog(range + '&q=.*')).json()).total, 0);
+    assert.equal(
+      (await (await readLog(range + '&q=test1%40')).json()).total,
+      1,
+    );
     const used = await client
       .db(dbName)
       .collection('workspaceInvitations')

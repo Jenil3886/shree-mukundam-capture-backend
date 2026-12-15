@@ -41,6 +41,10 @@ export interface WorkspaceAccessLink {
 }
 
 export interface WorkspaceAuditEvent {
+  category?: 'business' | 'security';
+  operationId?: string;
+  projectId?: string;
+  outputId?: string;
   actor?: string;
   action: string;
   target?: string;
@@ -64,6 +68,13 @@ export interface WorkspaceInvitation {
 export function studioCollections(db: Db) {
   return {
     photos: db.collection<PhotoDocument>('photoPlacements'),
+    editingJobs:
+      db.collection<import('./editing.js').EditingJob>('editingJobs'),
+    teamLedger: db.collection<import('./teamPay.js').TeamEntry>('teamLedger'),
+    workAssignments:
+      db.collection<import('./assignments.js').Assignment>('workAssignments'),
+    teamMembers:
+      db.collection<import('./teamMembers.js').Profile>('teamMembers'),
     workspaceData: db.collection<WorkspaceDocument>('workspaceData'),
     users: db.collection<WorkspaceAccount>('users'),
     workspaceSessions: db.collection<WorkspaceSession>('workspaceSessions'),
@@ -94,8 +105,33 @@ export async function ensureStudioIndexes(collections: StudioCollections) {
     ].map((collection) =>
       collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     ),
+    collections.editingJobs.createIndex(
+      { bookingId: 1 },
+      {
+        unique: true,
+        partialFilterExpression: { bookingId: { $type: 'string' } },
+      },
+    ),
+    collections.editingJobs.createIndex({ clientId: 1, created: -1 }),
+    collections.editingJobs.createIndex({ ref: 1 }, { unique: true }),
+    collections.teamLedger.createIndex(
+      { claim: 1 },
+      { unique: true, sparse: true },
+    ),
+    collections.teamLedger.createIndex({ member: 1, seq: 1 }),
+    collections.teamLedger.createIndex({ seq: 1 }, { unique: true }),
+    collections.workAssignments.createIndex({
+      memberId: 1,
+      status: 1,
+      'intervals.report': 1,
+    }),
+    collections.workAssignments.createIndex({
+      'scope.projectId': 1,
+      status: 1,
+    }),
+    collections.workAssignments.createIndex({ 'intervals.report': 1, _id: 1 }),
     collections.workspaceSessions.createIndex({ email: 1 }),
-    collections.workspaceAudit.createIndex({ timestamp: -1 }),
+    collections.workspaceAudit.createIndex({ timestamp: -1, _id: -1 }),
     collections.workspaceInvitations.createIndex(
       { tokenHash: 1 },
       { unique: true },

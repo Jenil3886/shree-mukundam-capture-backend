@@ -1,6 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Collection, type MongoClient } from 'mongodb';
+import { assignmentRoutes, syncSchedule } from './assignments.js';
+import { teamPayRoutes } from './teamPay.js';
+import { billingRoutes } from './billing.js';
+import { editingRoutes, cancelEditing } from './editing.js';
+import { memberRoutes } from './teamMembers.js';
+import { activityPage, activityQuery } from './activityLog.js';
 import { z } from 'zod';
 import {
   applyCommand,
@@ -16,6 +22,7 @@ import type { StudioCollections } from './database.js';
 import type { WorkspaceAccessOptions } from './workspaceAccess.js';
 import { hasPermission } from './permissions.js';
 import {
+  allShoots,
   studioBrand,
   studioContactText,
   type StudioData,
@@ -29,6 +36,8 @@ type Replay = {
 };
 export type WorkspaceDocument = {
   _id: 'studio';
+  teamRevision?: number;
+  scheduleRevision?: number;
   revision: number;
   data: StudioData;
   replays: Replay[];
@@ -41,17 +50,18 @@ const commandRequest = z.object({
   command: commandSchema,
 });
 export function workspaceRecords(
-  {
+  collections: StudioCollections,
+  access: WorkspaceAccessOptions & { studioOrigin?: string },
+  client: MongoClient,
+) {
+  const {
     workspaceData,
     users,
     workspaceSessions,
     workspaceInvitations,
     workspaceAudit,
     workspaceAccessLocks,
-  }: StudioCollections,
-  access: WorkspaceAccessOptions & { studioOrigin?: string },
-  client: MongoClient,
-) {
+  } = collections;
   const router = Router();
 
   async function getData(): Promise<WorkspaceDocument> {
@@ -318,6 +328,11 @@ export function workspaceRecords(
     body: z.infer<typeof commandRequest>,
     actor: Identity,
   ) {
+    if (body.command.type === 'delivery.update')
+      throw new WorkspaceError(
+        409,
+        'Open Editing & Delivery to review this output.',
+      );
     const before = await getData();
     const digest = createHash('sha256')
       .update(JSON.stringify(body.command))
@@ -342,6 +357,45 @@ export function workspaceRecords(
         409,
         'Another change was saved. Your form input is still here. Review the updated record and try again.',
       );
+    if (body.command.type === 'settings.save' && actor.role === 'owner') {
+      const roster = before.data.settings.team;
+      if (
+        JSON.stringify(
+          body.command.settings.team.map(({ id, name, role }) => [
+            id,
+            name,
+            role,
+          ]),
+        ) !==
+        JSON.stringify(roster.map(({ id, name, role }) => [id, name, role]))
+      )
+        throw new WorkspaceError(409, 'Manage the roster in Team Members.');
+      Object.assign(body.command.settings, { team: roster });
+    }
+    const requested = body.command;
+    if (requested.type === 'payment.record' && requested.kind !== 'Payment')
+      throw new WorkspaceError(
+        403,
+        'Use the Owner reversal action on the original receipt.',
+      );
+    if (requested.type === 'bill.issue') {
+      const voided = new Set(
+        before.data.finance?.filter((e) => e.type === 'void').map((e) => e.doc),
+      );
+      const last = before.data.documents
+        .filter((d) => d.kind === 'Final Bill' && d.bookingId === requested.id)
+        .at(-1);
+      if (last && !voided.has(last.id))
+        throw new WorkspaceError(
+          409,
+          'This booking already has a current final bill.',
+        );
+    }
+    if (requested.type === 'shoot.crew') {
+      const prior = allShoots(before.data).find((s) => s.id === requested.id);
+      if (requested.crew.some((name) => !prior?.crew.includes(name)))
+        throw new WorkspaceError(422, 'Add crew using Work Assignments.');
+    }
     const { data, result } = applyCommand(before.data, body.command, actor);
     const entry = {
       requestId: body.requestId,
@@ -351,11 +405,94 @@ export function workspaceRecords(
     };
     let after: WorkspaceDocument | null;
     try {
-      after = await records.findOneAndUpdate(
-        { _id: 'studio', revision: before.revision },
-        { $set: { data }, $inc: { revision: 1 }, $push: { replays: entry } },
-        { upsert: before.revision === 0, returnDocument: 'after' },
-      );
+      const write = (session?: import('mongodb').ClientSession) =>
+        records.findOneAndUpdate(
+          { _id: 'studio', revision: before.revision },
+          { $set: { data }, $inc: { revision: 1 }, $push: { replays: entry } },
+          { upsert: before.revision === 0, returnDocument: 'after', session },
+        );
+      const operation = body.command;
+      if (
+        (operation.type === 'expense.create' && operation.reference) ||
+        operation.type === 'booking.change' ||
+        operation.type === 'shoot.crew' ||
+        operation.type === 'payment.record' ||
+        operation.type === 'bill.issue'
+      ) {
+        after = await client.withSession((session) =>
+          session.withTransaction(async () => {
+            const updated = await write(session);
+            if (
+              updated &&
+              operation.type === 'expense.create' &&
+              operation.reference
+            ) {
+              const ref = operation.reference.toLowerCase();
+              if (
+                before.data.expenses.some(
+                  (x) => x.reference?.toLowerCase() === ref,
+                ) ||
+                (await collections.teamLedger.findOne(
+                  { claim: ref },
+                  { session, projection: { _id: 1 } },
+                ))
+              )
+                throw new WorkspaceError(
+                  409,
+                  'This receipt reference is already recorded.',
+                );
+            }
+            if (
+              updated &&
+              (operation.type === 'payment.record' ||
+                operation.type === 'bill.issue')
+            ) {
+              await collections.workspaceAudit.insertOne(
+                {
+                  actor: actor.email,
+                  category: 'business',
+                  operationId: body.requestId,
+                  projectId:
+                    operation.type === 'payment.record'
+                      ? operation.bookingId
+                      : operation.id,
+                  action: operation.type,
+                  target: result.id,
+                  timestamp: new Date(),
+                  result: 'success',
+                },
+                { session },
+              );
+              return updated;
+            }
+            if (
+              updated &&
+              (operation.type === 'booking.change' ||
+                operation.type === 'shoot.crew')
+            )
+              await syncSchedule(
+                collections,
+                session,
+                data,
+                actor.email,
+                operation,
+              );
+            if (
+              updated &&
+              operation.type === 'booking.change' &&
+              operation.change.kind === 'cancel'
+            )
+              await cancelEditing(
+                collections,
+                session,
+                operation.id,
+                actor.email,
+                operation.reason,
+              );
+            return updated;
+          }),
+        );
+      } else after = await write();
     } catch (error) {
       if (!(error instanceof MongoServerError) || error.code !== 11000)
         throw error;
@@ -384,11 +521,22 @@ export function workspaceRecords(
     };
   }
 
+  router.use('/team-payments', onlyOwner, teamPayRoutes(collections, client));
+  router.use('/billing', billingRoutes(collections, client));
+  router.use('/editing', editingRoutes(collections, client));
+  router.use('/assignments', assignmentRoutes(collections, client));
+  router.use(
+    '/members',
+    memberRoutes(collections, client, verifyCurrentPassword),
+  );
   router.get('/records', async (_req, res) => {
     const { data, revision } = await getData();
     res.json({
       revision,
-      data: viewFor(data, res.locals.workspaceActor as Identity),
+      data:
+        res.locals.workspaceActor.role === 'editor'
+          ? blankWorkspace()
+          : viewFor(data, res.locals.workspaceActor as Identity),
     });
   });
   router.post('/commands', async (req, res) => {
@@ -478,10 +626,20 @@ export function workspaceRecords(
       })),
     );
   });
-  router.get('/audit', onlyOwner, async (_req, res) => {
+  router.get('/audit', onlyOwner, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    // Older Studio builds expect a bare array for the unfiltered URL.
+    if (Object.keys(req.query).length) {
+      const query = activityQuery.safeParse(req.query);
+      if (!query.success)
+        return res.status(400).json({ message: 'Invalid activity filters.' });
+      return res.json(
+        await activityPage({ users, workspaceAudit }, query.data),
+      );
+    }
     const events = await workspaceAudit
       .find(
-        {},
+        { category: { $ne: 'business' } },
         {
           projection: {
             _id: 0,

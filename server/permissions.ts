@@ -4,6 +4,9 @@ export const rolePermissions: Record<WorkspaceRole, readonly string[]> = {
   owner: ['*'],
   manager: [
     'studio.read',
+    'members.read',
+    'assignments.read',
+    'assignments.write',
     'clients.read',
     'clients.write',
     'enquiries.read',

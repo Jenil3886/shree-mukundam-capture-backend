@@ -119,10 +119,19 @@ export async function createApp({
   });
   const authJson = express.json({ limit: '4kb' });
   const enquiryJson = express.json({ limit: '8kb' });
+  const memberJson = express.json({ limit: '512kb' });
   const commandJson = express.json({ limit: '128kb' });
   app.use(
     '/api',
     (req, res, next) => {
+      if (/^\/workspace\/members(?:\/[^/]+)?\/?$/i.test(req.path))
+        return memberJson(req, res, next);
+      if (
+        /^\/workspace\/(?:assignments|editing|billing|team-payments)\/?$/i.test(
+          req.path,
+        )
+      )
+        return commandJson(req, res, next);
       if (/^\/workspace\/commands\/?$/i.test(req.path))
         return commandJson(req, res, next);
       if (/^\/enquiries\/?$/i.test(req.path))

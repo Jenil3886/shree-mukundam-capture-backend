@@ -125,7 +125,69 @@ export type Booking = {
   orderId: string;
   date: string;
 };
+export type Split = {
+  project: string;
+  milestone?: string;
+  invoice?: string;
+  paise: number;
+};
+export type PriceLine = {
+  label: string;
+  units: number;
+  rate: number;
+  unit: string;
+  output?: string;
+};
+export type FinancialEvent = {
+  type: string;
+  actor: string;
+  at: string;
+  reason: string;
+  client: string;
+  project?: string;
+  payment?: string;
+  doc?: string;
+  lines?: PriceLine[];
+  paise?: number;
+  splits?: Split[];
+  due?: string;
+  source?: string;
+  pricing?: 'Package' | 'Items';
+};
+export function splits(p: Payment): Split[] {
+  return (
+    p.splits ??
+    (p.bookingId
+      ? [
+          {
+            project: p.bookingId,
+            milestone: p.milestoneId,
+            paise: toPaise(p.amount),
+          },
+        ]
+      : [])
+  );
+}
+export function paymentRows(data: StudioData, id: string) {
+  return data.payments.flatMap((p) =>
+    splits(p)
+      .filter((s) => s.project === id)
+      .map((s) => ({
+        ...p,
+        bookingId: id,
+        milestoneId: s.milestone || '',
+        amount: s.paise / 100,
+      })),
+  );
+}
+
 export type Payment = {
+  clientId?: string;
+  reference?: string;
+  splits?: Split[];
+  reverses?: string;
+  actor?: string;
+  at?: string;
   id: string;
   bookingId: string;
   milestoneId: string;
@@ -137,6 +199,7 @@ export type Payment = {
   receiptId: string;
 };
 export type Expense = {
+  reference?: string;
   id: string;
   bookingId: string;
   vendor: string;
@@ -161,7 +224,13 @@ export type Settings = {
     price: number;
     deliverableSelections?: DeliverableSelection[];
   }[];
-  team: { id: string; name: string; role: string }[];
+  team: {
+    id: string;
+    name: string;
+    role: string;
+    inactive?: boolean;
+    manualOnly?: boolean;
+  }[];
 };
 export type DocumentRecord = {
   id: string;
@@ -171,7 +240,14 @@ export type DocumentRecord = {
     | 'Estimate / Quotation'
     | 'Booking Order Form'
     | 'Final Bill'
+    | 'Client Statement'
     | 'Payment Receipt';
+  financial?: boolean;
+  jobId?: string;
+  due?: string;
+  balance?: number;
+  advance?: number;
+  subtotal?: number;
   client: Client;
   studio: Settings;
   date: string;
@@ -181,6 +257,9 @@ export type DocumentRecord = {
   received: number;
   transaction?: Pick<Payment, 'amount' | 'mode' | 'kind' | 'note'>;
   rows: {
+    unit?: string;
+    units?: number;
+    rate?: number;
     label: string;
     value: number;
     agreed?: number;
@@ -194,6 +273,7 @@ export type DocumentRecord = {
   bookingId?: string;
 };
 export type StudioData = {
+  finance?: FinancialEvent[];
   clients: Client[];
   leads: Lead[];
   quotes: Quote[];
@@ -218,9 +298,7 @@ const sumMoney = (values: number[]) =>
 export const quoteTotal = (v: QuoteVersion) =>
   sumMoney([v.price, v.extras, -v.discount]);
 export const netReceived = (data: StudioData, id: string) =>
-  sumMoney(
-    data.payments.filter((p) => p.bookingId === id).map((p) => p.amount),
-  );
+  sumMoney(paymentRows(data, id).map((p) => p.amount));
 export const expensesPaid = (expense: Expense) =>
   sumMoney(expense.transactions.map((p) => p.amount));
 export const expensesFor = (data: StudioData, id: string) =>
@@ -231,8 +309,8 @@ export const outstanding = (data: StudioData, booking: Booking) =>
     : sumMoney([booking.total, -netReceived(data, booking.id)]);
 export const onMilestone = (data: StudioData, bookingId: string, id: string) =>
   sumMoney(
-    data.payments
-      .filter((p) => p.bookingId === bookingId && p.milestoneId === id)
+    paymentRows(data, bookingId)
+      .filter((p) => p.milestoneId === id)
       .map((p) => p.amount),
   );
 export const dateLabel = (date: string) =>
