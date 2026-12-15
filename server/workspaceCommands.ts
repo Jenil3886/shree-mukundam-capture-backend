@@ -102,7 +102,24 @@ const deliverableSelections = z
 const version = z.object({
   events: z.array(event).min(1).max(100),
   deliverables: z.array(required).max(50),
-  deliverableSelections: deliverableSelections.optional(),
+  deliverableSelections: deliverableSelections
+    .superRefine((items, ctx) => {
+      items.forEach((item, index) => {
+        if (
+          item.kind !== 'Custom' &&
+          item.kind !== 'Edited Photos' &&
+          item.quantity &&
+          !/^0*[1-9][0-9]*$/.test(item.quantity)
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [index, 'quantity'],
+            message: 'Enter a whole number of at least 1.',
+          });
+        }
+      });
+    })
+    .optional(),
   price: nonnegative,
   extras: nonnegative,
   discount: nonnegative,

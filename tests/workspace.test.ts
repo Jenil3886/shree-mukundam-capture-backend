@@ -594,3 +594,33 @@ test('rebranding applies to new issues while historical document content stays i
     snapshot,
   );
 });
+
+test('new estimate writes reject invalid quantities and accept legacy omissions', () => {
+  const { event } = bookingFixture();
+  for (const [quantity, expected] of [
+    [undefined, true],
+    ['', true],
+    ['2', true],
+    ['0', false],
+    ['-1', false],
+    ['1.5', false],
+  ] as const) {
+    const result = commandSchema.safeParse({
+      type: 'quote.save',
+      client: { name: 'Fixture Client', phone: '', couple: '', address: '' },
+      version: {
+        events: [event],
+        deliverables: ['Highlight Film'],
+        deliverableSelections: [
+          { id: uid(), kind: 'Highlight Film', quantity },
+        ],
+        price: 25000,
+        extras: 0,
+        discount: 0,
+        terms: '',
+        change: '',
+      },
+    });
+    assert.equal(result.success, expected, String(quantity));
+  }
+});
