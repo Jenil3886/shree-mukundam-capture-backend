@@ -282,7 +282,14 @@ export function linkedJob(data: StudioData, b: Booking): EditingJob {
     history: [],
     outputs: b.deliverables.map((d) => {
       const s = quote?.deliverableSelections?.find((s) => s.id === d.id);
-      const quantity = Number(s?.quantity);
+      // Photo estimates use a separate, sometimes descriptive, count field.
+      // Preserve ranges for manual confirmation instead of guessing a quantity.
+      const count = s?.kind === 'Edited Photos' && s.photoCount?.trim();
+      const quantity = count
+        ? /^\d+$/.test(count) && qty.safeParse(Number(count)).success
+          ? Number(count)
+          : 0
+        : Number(s?.quantity);
       return {
         id: d.id,
         legacy: { ...d },

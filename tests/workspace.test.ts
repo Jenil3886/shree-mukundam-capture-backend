@@ -1,3 +1,4 @@
+import { linkedJob } from '../server/editing.js';
 import { studioBrand, studioContactText } from '../server/workspaceModel.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -509,6 +510,7 @@ test('structured selections survive revisions and produce one delivery item per 
       pages: '40',
     },
     { id: uid(), kind: 'Custom' as const, name: 'Legacy gallery' },
+    { id: uid(), kind: 'Edited Photos' as const, photoCount: '100' },
   ];
   let data = blankWorkspace();
   const save = (quantity: string, id?: string) => {
@@ -555,6 +557,15 @@ test('structured selections survive revisions and produce one delivery item per 
   data = applyCommand(data, accept, owner).data;
   data = applyCommand(data, accept, owner).data;
   assert.equal(data.bookings.length, 1);
+  const linked = linkedJob(data, data.bookings[0]);
+  assert.equal(linked.outputs.at(-1)?.quantity, 100);
+  const ranged = structuredClone(data);
+  const photos = ranged.quotes[0].versions[1].deliverableSelections!.at(-1)!;
+  photos.photoCount = '300–400';
+  assert.equal(
+    linkedJob(ranged, ranged.bookings[0]).outputs.at(-1)?.quantity,
+    0,
+  );
   assert.deepEqual(
     data.bookings[0].deliverables.map((item) => item.id),
     selections.map((item) => item.id),

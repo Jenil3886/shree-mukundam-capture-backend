@@ -34,9 +34,11 @@ const line = z.strictObject({
   rate: cash,
   output: id.optional(),
 });
+// Order forms use stable instalment names. Existing custom milestones may use UUIDs.
+const milestoneId = z.union([id, z.enum(['advance', 'event', 'delivery'])]);
 const split = z.strictObject({
   project: id,
-  milestone: id.optional(),
+  milestone: milestoneId.optional(),
   invoice: id.optional(),
   paise: positive,
 });
@@ -99,7 +101,7 @@ const op = z.discriminatedUnion('type', [
     payment: id,
     paise: positive,
     project: id.optional(),
-    milestone: id.optional(),
+    milestone: milestoneId.optional(),
     reason,
     kind: z.enum(['Correction', 'Refund']),
   }),

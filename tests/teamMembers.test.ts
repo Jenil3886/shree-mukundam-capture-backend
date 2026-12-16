@@ -1815,15 +1815,22 @@ test(
           },
           offline: 'Collected',
         });
-        await command({
-          type: 'payment.record',
-          bookingId: booking,
-          milestoneId: 'advance',
-          amount: 300,
+        // Exercise the same billing route as the Studio booking dialog.
+        const state = await current();
+        const booked = state.data.bookings.find((b) => b.id === booking)!;
+        const collect = {
+          type: 'collect',
+          paise: 30000,
           date: '2026-01-03',
           mode: 'UPI',
           note: '',
-          kind: 'Payment',
+          reference: 'studio-advance',
+          splits: [{ project: booking, milestone: 'advance', paise: 30000 }],
+        };
+        await send('billing', {
+          client: booked.clientId,
+          revision: state.revision,
+          operation: collect,
         });
         await command({ type: 'booking.complete', id: booking });
         for (const k of [photo, task]) await postTeam(id, approve(k));
