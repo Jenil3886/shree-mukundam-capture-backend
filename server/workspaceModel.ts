@@ -57,6 +57,7 @@ export type Shoot = {
   venue: string;
   coverage: string[];
   crew: string[];
+  crewRequirements?: import('./crew.js').CrewRequirement[];
   clientId: string;
 };
 export type Lead = {
@@ -216,6 +217,7 @@ export type Settings = {
   email: string;
   address: string;
   terms: string;
+  quotationValidityDays?: number;
   estimatePrefix: string;
   orderPrefix: string;
   receiptPrefix: string;
@@ -238,6 +240,7 @@ export type DocumentRecord = {
   id: string;
   number: string;
   templateVersion?: number;
+  crewLayout?: 1;
   kind:
     | 'Estimate / Quotation'
     | 'Booking Order Form'
@@ -271,6 +274,7 @@ export type DocumentRecord = {
   }[];
   note: string;
   terms?: string;
+  validUntil?: string;
   estimateId?: string;
   bookingId?: string;
 };
@@ -330,20 +334,42 @@ export const allShoots = (data: StudioData) => [
     .filter((b) => b.status !== 'Cancelled')
     .flatMap((b) => b.events),
 ];
-export const overlap = (a: Shoot, b: Shoot) =>
-  a.id !== b.id &&
-  !!a.date &&
-  !!b.date &&
-  !!(a.start && a.end && b.start && b.end) &&
-  a.date + a.start < (b.endDate || b.date) + b.end &&
-  b.date + b.start < (a.endDate || a.date) + a.end &&
-  a.crew.some((name) => b.crew.includes(name));
+export function hasEventTimes(event: Pick<Shoot, 'start' | 'end'>) {
+  return Boolean(event.start && event.end);
+}
+
+// Date-only work reserves the date for conflict detection. These bounds
+// are internal and never displayed as confirmed work or reporting times.
+export function eventBounds(
+  event: Pick<Shoot, 'date' | 'start' | 'end' | 'endDate'>,
+) {
+  const allDay = !hasEventTimes(event);
+  return {
+    allDay,
+    start: event.date + 'T' + (allDay ? '00:00' : event.start),
+    end: (event.endDate || event.date) + 'T' + (allDay ? '24:00' : event.end),
+  };
+}
+
+export function overlap(a: Shoot, b: Shoot) {
+  if (
+    a.id === b.id ||
+    !a.date ||
+    !b.date ||
+    !a.crew.some((name) => b.crew.includes(name))
+  )
+    return false;
+  const first = eventBounds(a);
+  const second = eventBounds(b);
+  return first.start < second.end && second.start < first.end;
+}
 export const emptySettings: Settings = {
   name: studioBrand.name,
   contacts: studioContactText,
   email: studioBrand.email,
   address: '',
   terms: '',
+  quotationValidityDays: undefined,
   estimatePrefix: 'EST-',
   orderPrefix: 'ORD-',
   receiptPrefix: 'RCP-',

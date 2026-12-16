@@ -360,13 +360,15 @@ export function memberRoutes(
           title: a.project + ' · ' + i.name,
           kind: 'Crew',
           date: i.report.slice(0, 10),
-          end: new Date(Date.parse(i.end + ':00Z') - 1)
-            .toISOString()
-            .slice(0, 10),
+          end: i.allDay
+            ? i.end.slice(0, 10)
+            : new Date(Date.parse(i.end + ':00Z') - 1)
+                .toISOString()
+                .slice(0, 10),
           description: [
             a.role,
             a.accepted?.includes(i.eventId) ? 'Completed' : a.status,
-            'Report ' + i.report.slice(11),
+            !i.allDay && 'Report ' + i.report.slice(11),
             i.venue,
           ]
             .filter(Boolean)

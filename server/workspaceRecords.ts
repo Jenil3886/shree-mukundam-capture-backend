@@ -1,7 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Collection, type MongoClient } from 'mongodb';
-import { assignmentRoutes, syncSchedule } from './assignments.js';
+import { crewTotal } from './crew.js';
+import {
+  assignmentRoutes,
+  syncSchedule,
+  openBookingPositions,
+} from './assignments.js';
 import { readReport } from './reporting.js';
 import { teamPayRoutes } from './teamPay.js';
 import { billingRoutes } from './billing.js';
@@ -413,10 +418,24 @@ export function workspaceRecords(
           { upsert: before.revision === 0, returnDocument: 'after', session },
         );
       const operation = body.command;
+      const savedCrew =
+        operation.type === 'quote.save' &&
+        (crewTotal(operation.version.events) > 0 ||
+          crewTotal(
+            before.data.quotes
+              .find((q) => q.id === operation.id)
+              ?.versions.at(-1)?.events ?? [],
+          ) > 0);
+      const converting =
+        operation.type === 'quote.accept' &&
+        !before.data.quotes.find((q) => q.id === operation.id)?.bookingId;
       if (
+        converting ||
+        savedCrew ||
         operation.type === 'expense.create' ||
         operation.type === 'booking.change' ||
         operation.type === 'shoot.crew' ||
+        operation.type === 'shoot.reschedule' ||
         operation.type === 'payment.record' ||
         operation.type === 'bill.issue'
       ) {
@@ -434,6 +453,48 @@ export function workspaceRecords(
                 );
             }
             const updated = await write(session);
+            if (updated && (savedCrew || converting)) {
+              const booking = converting
+                ? data.bookings.find((b) => b.id === result.id)
+                : undefined;
+              if (converting && !booking)
+                throw new WorkspaceError(409, 'Booking creation failed.');
+              const quote = data.quotes.find(
+                (q) => q.id === (booking?.estimateId ?? result.id),
+              )!;
+              const version = booking?.version ?? quote.versions.at(-1)!.number;
+              const positions = booking
+                ? await openBookingPositions(
+                    collections,
+                    session,
+                    data,
+                    booking,
+                    actor.email,
+                  )
+                : crewTotal(quote.versions.at(-1)!.events);
+              if (savedCrew || positions)
+                await workspaceAudit.insertOne(
+                  {
+                    actor: actor.email,
+                    category: 'business',
+                    operationId: body.requestId,
+                    ...(booking && { projectId: booking.id }),
+                    action: booking
+                      ? 'assignment.vacanciesOpened'
+                      : 'assignment.requirementsSaved',
+                    target: result.id,
+                    crew: {
+                      estimateId: quote.id,
+                      number: quote.number,
+                      version,
+                      positions,
+                    },
+                    timestamp: new Date(),
+                    result: 'success',
+                  },
+                  { session },
+                );
+            }
             if (
               updated &&
               operation.type === 'expense.create' &&
@@ -480,7 +541,8 @@ export function workspaceRecords(
             if (
               updated &&
               (operation.type === 'booking.change' ||
-                operation.type === 'shoot.crew')
+                operation.type === 'shoot.crew' ||
+                operation.type === 'shoot.reschedule')
             )
               await syncSchedule(
                 collections,
@@ -568,6 +630,7 @@ export function workspaceRecords(
             timestamp: 1,
             actor: 1,
             projectId: 1,
+            crew: 1,
             result: 1,
           },
         },

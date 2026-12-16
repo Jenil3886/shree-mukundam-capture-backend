@@ -452,8 +452,16 @@ test('draft schedules can be incomplete, and overnight revisions keep their esti
   const number = data.quotes[0].number;
   assert.equal(number, 'EST-001');
   assert.throws(
-    () => save({ type: 'quote.accept', id: id!, version: 1 }),
-    /date, start time and end time/,
+    () =>
+      save({
+        type: 'quote.save',
+        client,
+        version: {
+          ...version,
+          events: [{ ...event, date: '', coverage: ['Photography'] }],
+        },
+      }),
+    /date/,
   );
   const amended = { ...version, change: 'Finalised times' };
   assert.throws(
@@ -492,6 +500,131 @@ test('draft schedules can be incomplete, and overnight revisions keep their esti
   assert.equal(data.quotes[0].number, number);
   assert.equal(data.bookings[0].events[0].endDate, overnight.endDate);
   assert.equal(data.documents.at(-1)?.events[0].endDate, overnight.endDate);
+});
+
+test('a date-only estimate can be accepted and scheduled later', () => {
+  const { event } = bookingFixture();
+  const dateOnly = {
+    name: event.name,
+    date: event.date,
+    venue: event.venue,
+    coverage: event.coverage,
+  };
+  const result = applyCommand(
+    blankWorkspace(),
+    commandSchema.parse({
+      type: 'quote.save',
+      client: { name: 'Date-only client', phone: '', address: '', couple: '' },
+      version: {
+        events: [dateOnly],
+        deliverables: [],
+        price: 10000,
+        extras: 0,
+        discount: 0,
+        terms: '',
+        change: '',
+      },
+    }),
+    owner,
+  );
+  const accepted = applyCommand(
+    result.data,
+    {
+      type: 'quote.accept',
+      id: result.result.id!,
+      version: 1,
+    },
+    owner,
+  ).data;
+  const booking = accepted.bookings[0];
+  assert.equal(booking.events[0].start, '');
+  assert.equal(booking.events[0].end, '');
+  assert.equal(booking.total, 10000);
+  const updated = applyCommand(
+    accepted,
+    commandSchema.parse({
+      type: 'booking.change',
+      id: booking.id,
+      reason: 'Times confirmed',
+      change: { ...event, kind: 'schedule', eventId: booking.events[0].id },
+    }),
+    owner,
+  ).data;
+  assert.equal(updated.bookings[0].events[0].start, event.start);
+  assert.equal(updated.quotes[0].versions[0].events[0].start, '');
+  assert.equal(updated.documents[0].events[0].start, '');
+});
+
+test('new quotations ignore stale durations without validating or storing them', () => {
+  const { event } = bookingFixture();
+  const makeCommand = (duration: string) => ({
+    type: 'quote.save',
+    client: { name: 'Video test', phone: '', couple: '', address: '' },
+    version: {
+      events: [event],
+      deliverables: ['stale text'],
+      deliverableSelections: [
+        { id: uid(), kind: 'Highlight Film', quantity: '1', duration },
+        { id: uid(), kind: 'Full Video', quantity: '2' },
+        { id: uid(), kind: 'Short Video', duration: 'Up to 1 minute' },
+        {
+          id: uid(),
+          kind: 'Reels',
+          quantity: '3',
+          duration: 'Approx. 0.5–1 minutes',
+        },
+        { id: uid(), kind: 'Photo Album', quantity: '1' },
+        { id: uid(), kind: 'Edited Photos', photoCount: '100' },
+      ],
+      price: 75000,
+      extras: 0,
+      discount: 0,
+      terms: '',
+      change: '',
+    },
+  });
+  const legacy = makeCommand('3 minutes');
+  const textOnly = commandSchema.parse({
+    ...legacy,
+    version: {
+      ...legacy.version,
+      deliverableSelections: undefined,
+      deliverables: ['4 Reels · 30 seconds each', 'Private gallery'],
+    },
+  });
+  assert.deepEqual(
+    applyCommand(blankWorkspace(), textOnly, owner).data.quotes[0].versions[0]
+      .deliverables,
+    ['4 Reels', 'Private gallery'],
+  );
+  const saved = applyCommand(
+    blankWorkspace(),
+    commandSchema.parse(makeCommand('Approx. 5–3 minutes')),
+    owner,
+  );
+  const issued = applyCommand(
+    saved.data,
+    {
+      type: 'quote.issue',
+      id: saved.result.id!,
+      version: 1,
+    },
+    owner,
+  ).data;
+  const version = issued.quotes[0].versions[0];
+  assert.equal(version.price, 75000);
+  assert.ok(
+    version.deliverableSelections?.every((item) => !('duration' in item)),
+  );
+  assert.deepEqual(version.deliverables, [
+    '1 Highlight Film',
+    '2 Full Video',
+    '1 Short Video',
+    '3 Reels',
+    '1 Photo Album',
+    '100 Edited Photos',
+  ]);
+  assert.deepEqual(issued.documents[0].deliverables, version.deliverables);
 });
 
 test('structured selections survive revisions and produce one delivery item per selection with stable IDs', () => {
@@ -544,15 +677,29 @@ test('structured selections survive revisions and produce one delivery item per 
     return result.result.id!;
   };
   const id = save('4');
+  // Simulate a historical version with its original duration and issued PDF data.
+  const original = data.quotes[0].versions[0];
+  original.deliverableSelections![0].duration = '30–60 seconds';
+  original.deliverables[0] = '4 Reels · 30–60 seconds each';
+  data = applyCommand(
+    data,
+    { type: 'quote.issue', id, version: 1 },
+    owner,
+  ).data;
+  const snapshot = structuredClone(data.documents[0]);
+  assert.equal(snapshot.deliverables[0], original.deliverables[0]);
   save('6', id);
+  assert.deepEqual(data.quotes[0].versions[0], original);
+  assert.deepEqual(data.documents[0], snapshot);
+  assert.equal(
+    data.quotes[0].versions[1].deliverableSelections![0].duration,
+    undefined,
+  );
   assert.equal(
     data.quotes[0].versions[0].deliverables[0],
     '4 Reels · 30–60 seconds each',
   );
-  assert.equal(
-    data.quotes[0].versions[1].deliverables[0],
-    '6 Reels · 30–60 seconds each',
-  );
+  assert.equal(data.quotes[0].versions[1].deliverables[0], '6 Reels');
   const accept = { type: 'quote.accept' as const, id, version: 2 };
   data = applyCommand(data, accept, owner).data;
   data = applyCommand(data, accept, owner).data;
@@ -570,12 +717,9 @@ test('structured selections survive revisions and produce one delivery item per 
     data.bookings[0].deliverables.map((item) => item.id),
     selections.map((item) => item.id),
   );
-  assert.equal(
-    data.bookings[0].deliverables[0].name,
-    '6 Reels · 30–60 seconds each',
-  );
+  assert.equal(data.bookings[0].deliverables[0].name, '6 Reels');
   assert.deepEqual(
-    data.documents[0].deliverables,
+    data.documents.at(-1)?.deliverables,
     data.quotes[0].versions[1].deliverables,
   );
 });

@@ -1,4 +1,9 @@
-import { deliverableSummaries } from './deliverables.js';
+import {
+  deliverableSummaries,
+  legacyQuotationLine,
+  quotationSelection,
+} from './deliverables.js';
+import { crewRequirements, crewTotal, maxPositions } from './crew.js';
 import { z } from 'zod';
 import {
   acceptQuote,
@@ -56,9 +61,9 @@ const client = z.object({
   address: notes,
 });
 const timing = z.object({
-  date: z.union([date, z.literal('')]),
-  start: z.union([time, z.literal('')]),
-  end: z.union([time, z.literal('')]),
+  date,
+  start: z.union([time, z.literal('')]).default(''),
+  end: z.union([time, z.literal('')]).default(''),
   endDate: z.union([date, z.literal('')]).optional(),
   venue: short,
 });
@@ -101,7 +106,14 @@ const deliverableSelections = z
     'Duplicate deliverables are not allowed.',
   );
 const version = z.object({
-  events: z.array(event).min(1).max(100),
+  events: z
+    .array(event.extend({ crewRequirements: crewRequirements.optional() }))
+    .min(1)
+    .max(100)
+    .refine(
+      (events) => crewTotal(events) <= maxPositions,
+      'An estimate can have at most 250 crew positions.',
+    ),
   deliverables: z.array(required).max(50),
   deliverableSelections: deliverableSelections
     .superRefine((items, ctx) => {
@@ -133,6 +145,7 @@ const settings = z.object({
   email: z.union([z.email(), z.literal('')]),
   address: notes,
   terms: notes,
+  quotationValidityDays: z.number().int().min(1).max(365).optional(),
   estimatePrefix: short.min(1).max(32),
   orderPrefix: short.min(1).max(32),
   receiptPrefix: short.min(1).max(32),
@@ -205,6 +218,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('booking.complete'), id }),
   z.object({ type: z.literal('shoot.create'), clientId: id, event }),
+  z.object({ type: z.literal('shoot.reschedule'), id, schedule: timing }),
   z.object({
     type: z.literal('shoot.crew'),
     id,
@@ -281,14 +295,9 @@ function clientFor(data: StudioData, id: string) {
   );
 }
 
-function timingCheck(
-  shoot: Pick<Shoot, 'date' | 'start' | 'end' | 'endDate'>,
-  requireSchedule = false,
-) {
-  if (requireSchedule && !(shoot.date && shoot.start && shoot.end))
-    reject(
-      'Set a date, start time and end time for every event before confirming the booking.',
-    );
+function timingCheck(shoot: Pick<Shoot, 'date' | 'start' | 'end' | 'endDate'>) {
+  if (!date.safeParse(shoot.date).success)
+    reject('Set a valid date for every event.');
   if (shoot.endDate && (!shoot.date || shoot.endDate < shoot.date))
     reject('Choose an end date on or after the event date.');
   if (
@@ -407,6 +416,13 @@ export function applyCommand(
             )
           : undefined;
         if (q?.bookingId) reject('An accepted estimate is locked.');
+        if (
+          crewTotal(q?.versions.at(-1)?.events ?? []) &&
+          command.version.events.some((e) => !e.crewRequirements)
+        )
+          reject(
+            'Refresh the estimate to review crew requirements before saving a revision.',
+          );
         const lead = command.leadId
           ? existing(
               next.leads.find((l) => l.id === command.leadId),
@@ -422,11 +438,14 @@ export function applyCommand(
         const c: Client = { id: clientId, ...command.client };
         if (q || lead || command.clientId) clientFor(next, clientId);
         next.clients = [...next.clients.filter((x) => x.id !== clientId), c];
+        const selections =
+          command.version.deliverableSelections?.map(quotationSelection);
         const v = {
           ...command.version,
-          deliverables: command.version.deliverableSelections
-            ? deliverableSummaries(command.version.deliverableSelections)
-            : command.version.deliverables,
+          ...(selections && { deliverableSelections: selections }),
+          deliverables: selections
+            ? deliverableSummaries(selections)
+            : command.version.deliverables.map(legacyQuotationLine),
           number: (q?.versions.at(-1)?.number ?? 0) + 1,
           date: today(),
           events: command.version.events.map((e) => ({
@@ -465,7 +484,7 @@ export function applyCommand(
           quote.versions.find((item) => item.number === command.version),
           'Choose a valid estimate version to accept.',
         );
-        version.events.forEach((event) => timingCheck(event, true));
+        version.events.forEach((event) => timingCheck(event));
         const albumIncluded = version.deliverables.some((item) =>
           /album/i.test(item),
         );
@@ -505,6 +524,14 @@ export function applyCommand(
             d.note.startsWith(prefix),
         );
         if (snapshot) return { id: snapshot.id };
+        const validityDays = next.settings.quotationValidityDays;
+        const validUntil = validityDays
+          ? (() => {
+              const date = new Date(v.date + 'T00:00:00Z');
+              date.setUTCDate(date.getUTCDate() + validityDays);
+              return date.toISOString().slice(0, 10);
+            })()
+          : undefined;
         const doc = issue(
           next,
           {
@@ -512,9 +539,11 @@ export function applyCommand(
             client: clientFor(next, quote.clientId),
             date: v.date,
             events: v.events,
+            ...(crewTotal(v.events) > 0 && { crewLayout: 1 as const }),
             deliverables: v.deliverables,
             total: quoteTotal(v),
             received: 0,
+            ...(validUntil && { validUntil }),
             rows: [
               { label: 'Package', value: v.price },
               { label: 'Extras', value: v.extras },
@@ -548,7 +577,7 @@ export function applyCommand(
               endDate: change.endDate || undefined,
               venue: change.venue,
             };
-            timingCheck(updated, true);
+            timingCheck(updated);
             checkCrew(next, updated);
             Object.assign(event, updated);
           } else event.coverage = [...new Set(change.coverage)];
@@ -584,9 +613,18 @@ export function applyCommand(
           crew: [],
         };
         timingCheck(shoot);
-        if (!shoot.date || !shoot.start || !shoot.end)
-          reject('Set a date and times to add a shoot to the calendar.');
         next.shoots.push(shoot);
+        return { id: shoot.id };
+      }
+      case 'shoot.reschedule': {
+        const shoot = existing(
+          next.shoots.find((s) => s.id === command.id),
+          'Shoot not found.',
+        );
+        const updated = { ...shoot, ...command.schedule };
+        timingCheck(updated);
+        checkCrew(next, updated);
+        Object.assign(shoot, updated);
         return { id: shoot.id };
       }
       case 'shoot.crew': {

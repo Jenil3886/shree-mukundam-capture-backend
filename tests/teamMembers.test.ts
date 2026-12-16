@@ -55,9 +55,7 @@ test(
   'isolated directory, permissions, profile lifecycle, photos and unique account links',
   { skip: !process.env.IAM_TEST_MONGODB_URI },
   async (t) => {
-    const client = await MongoClient.connect(
-      'mongodb://127.0.0.1:27017/?directConnection=true',
-    );
+    const client = await MongoClient.connect(process.env.IAM_TEST_MONGODB_URI!);
     const db = client.db('iam_test_' + randomUUID().replaceAll('-', ''));
     t.after(async () => {
       await db.dropDatabase();

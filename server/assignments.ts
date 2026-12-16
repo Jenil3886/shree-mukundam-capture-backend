@@ -4,8 +4,9 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type { ClientSession, Filter, MongoClient } from 'mongodb';
 import type { StudioCollections } from './database.js';
-import type { StudioData, Shoot } from './workspaceModel.js';
-import { allShoots } from './workspaceModel.js';
+import { roleKey, type CrewRequirement } from './crew.js';
+import type { StudioData, Shoot, Booking } from './workspaceModel.js';
+import { allShoots, eventBounds } from './workspaceModel.js';
 import { WorkspaceError } from './workspaceCommands.js';
 import { hasPermission } from './permissions.js';
 
@@ -81,6 +82,7 @@ export type Interval = {
   start: string;
   end: string;
   report: string;
+  allDay?: true;
 };
 type Entry = {
   at: Date;
@@ -92,6 +94,13 @@ type Entry = {
 export type Assignment = {
   _id: string;
   revision: number;
+  crewPositionKey?: string;
+  crewSource?: {
+    code: CrewRequirement['code'];
+    position: number;
+    version: number;
+    estimateId: string;
+  };
   scope:
     | z.infer<typeof scope>
     | { kind: 'editing'; projectId: string; eventId: string };
@@ -134,19 +143,22 @@ const fail = (message: string): never => {
   throw new WorkspaceError(422, message);
 };
 export function interval(s: Shoot, lead = 0): Interval {
-  const start = s.date + 'T' + s.start,
-    end = (s.endDate || s.date) + 'T' + s.end;
-  if (!s.date || !s.start || !s.end || end <= start)
-    fail('Complete the shoot schedule first.');
+  const { start, end, allDay } = eventBounds(s);
+  if (!s.date || end <= start)
+    fail('Set a valid shoot date and schedule first.');
   return {
     eventId: s.id,
     name: s.name,
     venue: s.venue,
     start,
     end,
-    report: stamp(new Date(Date.parse(start + ':00+05:30') - lead * 60000)),
+    ...(allDay && { allDay: true as const }),
+    report: allDay
+      ? start
+      : stamp(new Date(Date.parse(start + ':00+05:30') - lead * 60000)),
   };
 }
+
 export function clashes(a: Interval, b: Interval) {
   return a.report < b.end && b.report < a.end;
 }
@@ -172,7 +184,8 @@ function schedule(
     .filter((e) => !remaining || remaining.includes(e.id))
     .map((s) => interval(s, lead))
     .sort((a, b) => a.report.localeCompare(b.report));
-  if (intervals.some((a, i) => i > 0 && clashes(a, intervals[i - 1])))
+  const timed = intervals.filter((slot) => !slot.allDay);
+  if (timed.some((a, i) => i > 0 && clashes(a, timed[i - 1])))
     fail('Overlapping functions need separate crew slots.');
   return { project, intervals };
 }
@@ -205,13 +218,7 @@ async function checkReservation(
     if (unavailable(profile?.unavailable || [], slot))
       fail('Unavailable during ' + slot.name + ' including reporting time.');
     for (const shoot of allShoots(data)) {
-      if (
-        !shoot.crew.includes(m.name) ||
-        !shoot.date ||
-        !shoot.start ||
-        !shoot.end
-      )
-        continue;
+      if (!shoot.crew.includes(m.name) || !shoot.date) continue;
       if (clashes(slot, interval(shoot)))
         fail(
           'Existing crew reservation for ' +
@@ -232,7 +239,9 @@ async function checkReservation(
               ' · ' +
               other.role +
               ' (' +
-              busy.report.replace('T', ' ') +
+              (busy.allDay
+                ? busy.start.slice(0, 10)
+                : busy.report.replace('T', ' ')) +
               ').',
           );
         if (
@@ -267,6 +276,80 @@ function note(
     ...(before && { before }),
   });
 }
+function newAssignment(
+  data: StudioData,
+  actor: string,
+  plan: Pick<
+    Assignment,
+    | 'scope'
+    | 'role'
+    | 'leadMinutes'
+    | 'responsibilities'
+    | 'notes'
+    | 'memberId'
+    | 'memberName'
+  >,
+): Assignment {
+  const assignment: Assignment = {
+    ...plan,
+    _id: randomUUID(),
+    revision: 0,
+    ...schedule(data, plan.scope, plan.leadMinutes),
+    status: plan.memberId ? 'Planned' : 'Vacant',
+    history: [],
+  };
+  note(
+    assignment,
+    actor,
+    plan.memberId
+      ? 'Planned for ' + plan.memberName
+      : 'Staffing requirement opened',
+  );
+  return assignment;
+}
+
+// Caller holds the workspace revision write in the quote acceptance transaction.
+export async function openBookingPositions(
+  c: StudioCollections,
+  session: ClientSession,
+  data: StudioData,
+  booking: Booking,
+  actor: string,
+) {
+  const positions: Assignment[] = [];
+  for (const event of booking.events) {
+    for (const row of event.crewRequirements ?? []) {
+      const roleId =
+        row.code === 'custom' ? ['custom', roleKey(row.label)] : [row.code];
+      for (let position = 1; position <= row.quantity; position++) {
+        const assignment = newAssignment(data, actor, {
+          scope: { kind: 'booking', projectId: booking.id, eventId: event.id },
+          role: row.label,
+          leadMinutes: 0,
+          notes: '',
+          responsibilities: '',
+        });
+        assignment.crewPositionKey = JSON.stringify([
+          booking.id,
+          event.id,
+          roleId,
+          position,
+        ]);
+        assignment.crewSource = {
+          code: row.code,
+          position,
+          version: booking.version,
+          estimateId: booking.estimateId,
+        };
+        positions.push(assignment);
+      }
+    }
+  }
+  if (positions.length)
+    await c.workAssignments.insertMany(positions, { session });
+  return positions.length;
+}
+
 async function mutate(
   c: StudioCollections,
   session: ClientSession,
@@ -284,22 +367,10 @@ async function mutate(
     const { memberId, scope, leadMinutes, role, responsibilities, notes } =
       input;
     const values = { scope, leadMinutes, role, responsibilities, notes };
-    const assignment: Assignment = {
+    const assignment = newAssignment(data, actor, {
       ...values,
-      _id: randomUUID(),
-      revision: 0,
-      ...schedule(data, input.scope, input.leadMinutes),
       ...(memberId && (await person(memberId))),
-      status: memberId ? 'Planned' : 'Vacant',
-      history: [],
-    };
-    note(
-      assignment,
-      actor,
-      memberId
-        ? 'Planned for ' + assignment.memberName
-        : 'Staffing requirement opened',
-    );
+    });
     await c.workAssignments.insertOne(assignment, { session });
     return assignment._id;
   }
@@ -319,6 +390,8 @@ async function mutate(
         fail('Only open plans can be edited.');
       const before = a.intervals;
       const { role, leadMinutes, notes, responsibilities } = input;
+      if (a.crewSource && role !== a.role)
+        fail('The role is fixed by the accepted estimate.');
       Object.assign(
         a,
         { role, leadMinutes, notes, responsibilities },
@@ -372,6 +445,8 @@ async function mutate(
         history: [],
         status: reserved.includes(a.status) ? 'Confirmed' : 'Planned',
       };
+      // Only the original position holds the unique key, including after replacement.
+      delete next.crewPositionKey;
       if (input.accepted?.length) {
         if (
           a.status !== 'Submitted' ||
@@ -439,14 +514,15 @@ export async function syncSchedule(
         reason: string;
         change: { kind: string; eventId?: string };
       }
-    | { type: 'shoot.crew'; id: string },
+    | { type: 'shoot.crew'; id: string }
+    | { type: 'shoot.reschedule'; id: string },
 ) {
   if (input.type === 'shoot.crew') {
     const s = allShoots(data).find((x) => x.id === input.id)!;
     const ids = data.settings.team
       .filter((m) => s.crew.includes(m.name))
       .map((m) => m.id);
-    if (!ids.length || !s.date || !s.start || !s.end) return;
+    if (!ids.length || !s.date) return;
     const slot = interval(s);
     const busy = await c.workAssignments
       .find({ memberId: { $in: ids }, status: { $in: reserved } }, { session })
@@ -455,11 +531,13 @@ export async function syncSchedule(
       fail('Crew conflict with an existing work assignment.');
     return;
   }
-  if (input.change.kind === 'coverage') return;
+  const standalone = input.type === 'shoot.reschedule';
+  if (!standalone && input.change.kind === 'coverage') return;
+  const eventId = standalone ? input.id : input.change.eventId;
   const affected = await c.workAssignments
     .find(
       {
-        'scope.kind': 'booking',
+        'scope.kind': standalone ? 'shoot' : 'booking',
         'scope.projectId': input.id,
         status: { $nin: closed },
       },
@@ -467,12 +545,11 @@ export async function syncSchedule(
     )
     .toArray();
   for (const a of affected) {
-    if (input.change.kind === 'cancel') {
+    if (!standalone && input.change.kind === 'cancel') {
       a.status = 'Cancelled';
       note(a, actor, 'Booking cancelled · ' + input.reason);
     } else {
-      if (!a.intervals.some((i) => i.eventId === input.change.eventId))
-        continue;
+      if (!a.intervals.some((i) => i.eventId === eventId)) continue;
       const before = a.intervals;
       a.intervals = schedule(
         data,
@@ -482,14 +559,19 @@ export async function syncSchedule(
       ).intervals;
       if (reserved.includes(a.status))
         await checkReservation(c, session, data, a);
-      note(a, actor, 'Rescheduled · ' + input.reason, before);
+      note(
+        a,
+        actor,
+        standalone ? 'Shoot schedule updated' : 'Rescheduled · ' + input.reason,
+        before,
+      );
     }
     await c.workAssignments.replaceOne({ _id: a._id }, a, { session });
   }
-  if (input.change.kind === 'schedule')
+  if (eventId)
     await syncSchedule(c, session, data, actor, {
       type: 'shoot.crew',
-      id: input.change.eventId!,
+      id: eventId,
     });
 }
 

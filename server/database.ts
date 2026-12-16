@@ -45,6 +45,12 @@ export interface WorkspaceAuditEvent {
   operationId?: string;
   projectId?: string;
   outputId?: string;
+  crew?: {
+    estimateId: string;
+    number?: string;
+    version: number;
+    positions: number;
+  };
   actor?: string;
   action: string;
   target?: string;
@@ -120,6 +126,13 @@ export async function ensureStudioIndexes(collections: StudioCollections) {
     ),
     collections.teamLedger.createIndex({ member: 1, seq: 1 }),
     collections.teamLedger.createIndex({ seq: 1 }, { unique: true }),
+    collections.workAssignments.createIndex(
+      { crewPositionKey: 1 },
+      {
+        unique: true,
+        partialFilterExpression: { crewPositionKey: { $type: 'string' } },
+      },
+    ),
     collections.workAssignments.createIndex({
       memberId: 1,
       status: 1,
