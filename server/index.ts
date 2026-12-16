@@ -47,18 +47,14 @@ const studioOrigin = configuredOrigin(
   'STUDIO_ORIGIN',
   production ? undefined : 'http://localhost:5181',
 );
-const mongoUri = required(
-  'MONGODB_URI',
-  production ? undefined : 'mongodb://127.0.0.1:27017',
-);
+// Development must never inherit hosted database credentials from .env or the shell.
+const mongoUri = production
+  ? required('MONGODB_URI')
+  : 'mongodb://127.0.0.1:27017/?directConnection=true';
+const databaseName = production ? required('MONGODB_DB') : 'shree_mukundam';
 if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
   throw new Error('MONGODB_URI must use mongodb:// or mongodb+srv://.');
 }
-const databaseName = required(
-  'MONGODB_DB',
-  production ? undefined : 'shree_mukundam',
-);
-
 const port = Number(env.PORT ?? 3001);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PORT must be an integer from 1 to 65535.');

@@ -258,7 +258,7 @@ function transfers(events: Entry[]) {
   });
 }
 type Work = ReturnType<typeof buildWork>[number];
-function buildWork(
+export function buildWork(
   tasks: Assignment[],
   jobs: { _id: string; bookingId?: string; state: string; ref: string }[],
   cancelled: string[],
@@ -309,7 +309,7 @@ function target(t: Terms, s: Snapshot, work: Work[]) {
   if (t.unit === 'Function') return Math.min(t.quantity, a.accepted);
   return tasks.every((x) => x.status === 'Completed') ? t.quantity : 0;
 }
-function calculate(work: Work[], events: Entry[]) {
+export function calculate(work: Work[], events: Entry[]) {
   const payments = transfers(events);
   const rows = work.map((a) => {
     const history = events.filter((e) => taskKey(e) === a.id);

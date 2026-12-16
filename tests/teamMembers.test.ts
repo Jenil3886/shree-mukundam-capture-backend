@@ -1027,6 +1027,19 @@ test(
           command: { type: 'booking.complete', id: bookingId },
         });
         assert.equal(complete.status, 200, await complete.text());
+        await postTeam(id, approve(task));
+        await postTeam(
+          id,
+          pay(10000, [{ assignment: task, amount: 10000 }], 'linked-job'),
+        );
+        const report = await (await call('reports', owner)).json();
+        const result = report.projects.find(
+          (p: { id: string }) => p.id === bookingId,
+        );
+        assert.equal(result.profit, 290000);
+        assert.equal(result.cash, -10000);
+        assert.equal(result.teamDue, 0);
+        assert.ok(!report.projects.some((p: { id: string }) => p.id === key));
       },
     );
     await t.test(
@@ -1344,6 +1357,39 @@ test(
           owner,
         );
         assert.equal((await state(booking)).paid, 10000);
+        const job = await (await call('editing/' + project, owner)).json();
+        const split = job.tasks.find(
+          (a: { _id: string }) => a._id && a.editing.accepted === 40,
+        );
+        await postTeam(split.memberId, approve(split._id));
+        await postTeam(
+          split.memberId,
+          pay(6000, [{ assignment: split._id, amount: 6000 }], 'standalone'),
+        );
+        const w = (await workspaceData.findOne({ _id: 'studio' }))!;
+        const expense = await call('commands', owner, {
+          requestId: randomUUID(),
+          revision: w.revision,
+          command: {
+            type: 'expense.create',
+            vendor: 'Print',
+            category: 'Printing',
+            bookingId: '',
+            jobId: project,
+            date: '2026-01-01',
+            total: 20,
+            reference: 'print-01',
+          },
+        });
+        assert.equal(expense.status, 200, await expense.text());
+        const report = await (await call('reports', owner)).json();
+        const result = report.projects.find(
+          (p: { id: string }) => p.id === project,
+        );
+        assert.equal(result.vendor, 2000);
+        assert.equal(result.billed, 150000);
+        assert.equal(result.cash, result.paid - 6000);
+        assert.equal(result.profit, 150000 - result.incurred);
       },
     );
     await t.test(
@@ -1365,7 +1411,12 @@ test(
         );
         const send = (op: object, status = 200) => postTeam(member, op, status);
         const advance = await send(pay(8000, [], 'early', true));
-        assert.equal((await ledger()).payments[0].available, 8000);
+        assert.equal(
+          (await ledger()).payments.find(
+            (p: { id: string }) => p.id === advance,
+          ).available,
+          8000,
+        );
         const original = await workAssignments.findOne({
           status: 'Completed',
           'scope.kind': 'booking',
@@ -1633,6 +1684,252 @@ test(
           assert.equal((await cost(task(1))).earned, n === 2 ? 10000 : 0);
           assert.equal((await cost(task(2))).earned, 0);
         }
+      },
+    );
+    await t.test(
+      'Phone enquiry to accepted photography quote, crew, delivery, payments and margin',
+      async () => {
+        const current = async () =>
+          (await workspaceData.findOne({ _id: 'studio' }))!;
+        const send = async (path: string, body: object) => {
+          const r = await call(path, owner, {
+            requestId: randomUUID(),
+            ...body,
+          });
+          const result = await r.json();
+          assert.equal(r.status, 200, JSON.stringify(result));
+          return result;
+        };
+        const command = async (command: object) =>
+          (
+            await send('commands', {
+              command,
+              revision: (await current()).revision,
+            })
+          ).result.id as string;
+        const client = {
+          name: 'Flow test',
+          phone: '',
+          address: 'Surat',
+          couple: '',
+        };
+        const leadId = await command({
+          type: 'lead.create',
+          client,
+          source: 'Phone',
+          request: 'Photos',
+          followup: '2026-01-01',
+        });
+        const quote = await command({
+          type: 'quote.save',
+          client,
+          leadId,
+          version: {
+            events: [
+              {
+                name: 'Portrait',
+                date: '2026-01-05',
+                start: '09:00',
+                end: '11:00',
+                venue: 'Studio',
+                coverage: ['Photography'],
+              },
+            ],
+            deliverables: ['Reels'],
+            price: 3100,
+            discount: 100,
+            extras: 0,
+            terms: 'Terms',
+            change: '',
+          },
+        });
+        const booking = await command({
+          type: 'quote.accept',
+          id: quote,
+          version: 1,
+        });
+        const photo = (
+          await send('assignments', {
+            operation: {
+              type: 'create',
+              role: 'Photographer',
+              memberId: id,
+              scope: { kind: 'booking', projectId: booking },
+            },
+          })
+        ).id;
+        await postTeam(id, terms(photo));
+        for (const [n, status] of [
+          'Confirmed',
+          'In progress',
+          'Submitted',
+          'Completed',
+        ].entries())
+          await send('assignments', {
+            operation: { type: 'advance', id: photo, status, revision: n + 1 },
+          });
+        const key = (
+          await (await call('editing?bookingId=' + booking, owner)).json()
+        ).items[0].id;
+        const job = async () =>
+          await (await call('editing/' + key, owner)).json();
+        const output = (await job()).outputs[0].id;
+        const edit = async (op: object) =>
+          send('editing', {
+            operation: {
+              id: key,
+              output,
+              revision: (await job()).revision,
+              ...op,
+            },
+          });
+        await edit({
+          type: 'update',
+          spec: {
+            name: 'Reels',
+            service: 'Reels',
+            unit: 'reels',
+            quantity: 1,
+            due: '2026-01-09',
+          },
+        });
+        await edit({
+          type: 'assign',
+          member: id,
+          quantity: 1,
+          due: '2026-01-09',
+        });
+        const task = (await job()).tasks[0]._id;
+        await postTeam(id, terms(task));
+        await edit({ type: 'submit', task, quantity: 1 });
+        await edit({ type: 'accept', task, quantity: 1 });
+        await edit({
+          type: 'deliver',
+          batch: (await job()).outputs[0].batches[0].id,
+          recipient: 'Client',
+          delivered: '2026-01-09',
+          approval: {
+            approver: 'Client',
+            approvedOn: '2026-01-09',
+            method: 'Call',
+          },
+          offline: 'Collected',
+        });
+        await command({
+          type: 'payment.record',
+          bookingId: booking,
+          milestoneId: 'advance',
+          amount: 300,
+          date: '2026-01-03',
+          mode: 'UPI',
+          note: '',
+          kind: 'Payment',
+        });
+        await command({ type: 'booking.complete', id: booking });
+        for (const k of [photo, task]) await postTeam(id, approve(k));
+        await postTeam(
+          id,
+          pay(
+            20000,
+            [photo, task].map((assignment) => ({ assignment, amount: 10000 })),
+            'combined-flow',
+          ),
+        );
+        const project = (
+          await (await call('reports', owner)).json()
+        ).projects.find((p: { id: string }) => p.id === booking);
+        assert.deepEqual(
+          [
+            project.value,
+            project.discount,
+            project.profit,
+            project.cash,
+            project.due,
+            project.teamDue,
+          ],
+          [300000, 10000, 280000, 10000, 270000, 0],
+        );
+      },
+    );
+    await t.test(
+      'Phase 6 reconciles actual postings across every project and protects costs',
+      async () => {
+        for (const user of [manager, editor, portfolio]) {
+          for (const path of ['reports', 'business-activity'])
+            assert.equal((await call(path, user)).status, 403);
+        }
+        for (const user of [editor, portfolio])
+          assert.equal((await call('dashboard', user)).status, 403);
+        const ops = await call('dashboard', manager);
+        assert.equal(ops.status, 200);
+        assert.doesNotMatch(
+          await ops.text(),
+          /earned|approved|committed|salary|amount|rate"/,
+        );
+        const feed = await (await call('business-activity', owner)).json();
+        assert.ok(feed.items.length);
+        const res = await call('reports', owner);
+        assert.equal(res.status, 200);
+        const report: ReturnType<
+          typeof import('../server/reporting.js').economics
+        > = await res.json();
+        const billing = await (await call('billing', owner)).json();
+        const team = await ledger();
+        const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
+        assert.equal(report.projects.length, billing.projects.length);
+        assert.ok(
+          report.projects.some(
+            (p) => p.cancelled && p.date && p.value !== null,
+          ),
+        );
+        assert.ok(report.projects.some((p) => p.kind === 'Photography'));
+        for (const p of report.projects) {
+          const src = billing.projects.find(
+            (x: { id: string }) => x.id === p.id,
+          );
+          assert.equal(p.billed, src.billed);
+          assert.equal(p.paid, src.paid);
+          assert.equal(
+            p.profit,
+            p.date && p.value !== null ? p.value - p.incurred : null,
+          );
+          assert.equal(
+            sum(
+              report.cash
+                .filter((c) => c.type === 'Client' && c.project === p.id)
+                .map((c) => c.amount),
+            ),
+            p.paid,
+          );
+        }
+        const collected = sum(
+          report.cash.filter((c) => c.type === 'Client').map((c) => c.amount),
+        );
+        const out = -sum(
+          report.cash.filter((c) => c.type === 'Team').map((c) => c.amount),
+        );
+        assert.equal(
+          collected,
+          sum(
+            billing.payments.map((p: { amount: number }) =>
+              Math.round(p.amount * 100),
+            ),
+          ),
+        );
+        assert.equal(
+          out,
+          sum(team.payments.map((p: { net: number }) => p.net)),
+        );
+        assert.equal(
+          sum(report.costs.map((c) => c.earned)),
+          sum(team.rows.map((r: { earned: number }) => r.earned)),
+        );
+        console.log('Reconciliation in paise', {
+          collected,
+          out,
+          earned: sum(report.costs.map((c) => c.earned)),
+          due: sum(report.costs.map((c) => c.due)),
+        });
       },
     );
   },

@@ -560,6 +560,18 @@ export function assignmentRoutes(c: StudioCollections, client: MongoClient) {
         const result = {
           id: await mutate(c, session, workspace.data, actor, operation),
         };
+        await c.workspaceAudit.insertOne(
+          {
+            actor,
+            operationId: requestId,
+            category: 'business',
+            action: 'assignment.' + operation.type,
+            target: result.id,
+            timestamp: new Date(),
+            result: 'success',
+          },
+          { session },
+        );
         await c.workspaceData.updateOne(
           { _id: 'studio' },
           { $push: { replays: { requestId, actor, digest, result } } },

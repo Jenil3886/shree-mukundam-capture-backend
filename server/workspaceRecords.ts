@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Collection, type MongoClient } from 'mongodb';
 import { assignmentRoutes, syncSchedule } from './assignments.js';
+import { readReport } from './reporting.js';
 import { teamPayRoutes } from './teamPay.js';
 import { billingRoutes } from './billing.js';
 import { editingRoutes, cancelEditing } from './editing.js';
@@ -413,7 +414,7 @@ export function workspaceRecords(
         );
       const operation = body.command;
       if (
-        (operation.type === 'expense.create' && operation.reference) ||
+        operation.type === 'expense.create' ||
         operation.type === 'booking.change' ||
         operation.type === 'shoot.crew' ||
         operation.type === 'payment.record' ||
@@ -421,6 +422,17 @@ export function workspaceRecords(
       ) {
         after = await client.withSession((session) =>
           session.withTransaction(async () => {
+            if (operation.type === 'expense.create' && operation.jobId) {
+              const job = await collections.editingJobs.findOne(
+                { _id: operation.jobId },
+                { session, projection: { bookingId: 1 } },
+              );
+              if (!job || job.bookingId)
+                throw new WorkspaceError(
+                  422,
+                  'Choose a standalone editing job.',
+                );
+            }
             const updated = await write(session);
             if (
               updated &&
@@ -521,6 +533,53 @@ export function workspaceRecords(
     };
   }
 
+  router.get('/reports', onlyOwner, async (_req, res) => {
+    res
+      .set('Cache-Control', 'no-store')
+      .json(await readReport(collections, client, true));
+  });
+  router.get('/dashboard', async (_req, res) => {
+    const role = res.locals.workspaceActor.role;
+    if (role !== 'owner' && role !== 'manager') return res.sendStatus(403);
+    res
+      .set('Cache-Control', 'no-store')
+      .json(await readReport(collections, client, false));
+  });
+  router.get('/business-activity', onlyOwner, async (req, res) => {
+    const query = z
+      .object({
+        category: z
+          .enum(['team', 'billing', 'editing', 'assignment', 'all'])
+          .default('all'),
+        page: z.coerce.number().int().min(1).max(100000).default(1),
+      })
+      .safeParse(req.query);
+    if (!query.success) return res.sendStatus(400);
+    const { category, page } = query.data;
+    const rows = await workspaceAudit
+      .find(
+        {
+          category: 'business',
+          ...(category !== 'all' && { action: new RegExp('^' + category) }),
+        },
+        {
+          projection: {
+            action: 1,
+            timestamp: 1,
+            actor: 1,
+            projectId: 1,
+            result: 1,
+          },
+        },
+      )
+      .sort({ timestamp: -1, _id: -1 })
+      .skip((page - 1) * 20)
+      .limit(21)
+      .toArray();
+    res
+      .set('Cache-Control', 'no-store')
+      .json({ items: rows.slice(0, 20), more: rows.length > 20 });
+  });
   router.use('/team-payments', onlyOwner, teamPayRoutes(collections, client));
   router.use('/billing', billingRoutes(collections, client));
   router.use('/editing', editingRoutes(collections, client));

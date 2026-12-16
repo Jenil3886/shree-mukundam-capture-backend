@@ -112,6 +112,7 @@ export type Delivery = {
     | 'Delivered';
 };
 export type Booking = {
+  completedOn?: string;
   id: string;
   clientId: string;
   estimateId: string;
@@ -199,6 +200,7 @@ export type Payment = {
   receiptId: string;
 };
 export type Expense = {
+  jobId?: string;
   reference?: string;
   id: string;
   bookingId: string;

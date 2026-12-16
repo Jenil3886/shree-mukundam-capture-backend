@@ -231,6 +231,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('expense.create'),
+    jobId: id.optional(),
     reference: z.string().trim().max(300).optional(),
     bookingId: z.union([id, z.literal('')]),
     vendor: required,
@@ -568,6 +569,9 @@ export function applyCommand(
             'Mark all deliverables delivered before completing this booking.',
           );
         b.status = 'Completed';
+        b.completedOn = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kolkata',
+        }).format(new Date());
         b.activity.push('Booking completed');
         return { id: b.id };
       }
@@ -681,8 +685,11 @@ export function applyCommand(
         return { id: tx.receipt.id };
       }
       case 'expense.create': {
+        if (command.jobId && command.bookingId)
+          reject('Select one expense project.');
         if (command.bookingId) bookingFor(next, command.bookingId);
         const expense = {
+          ...(command.jobId && { jobId: command.jobId }),
           id: uid(),
           bookingId: command.bookingId,
           vendor: command.vendor,

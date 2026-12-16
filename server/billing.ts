@@ -133,7 +133,7 @@ function available(d: StudioData, p: Payment) {
     entries.map((t) => toPaise(t.amount) - sum(splits(t).map((s) => s.paise))),
   );
 }
-function report(d: StudioData, jobs: EditingJob[]) {
+export function report(d: StudioData, jobs: EditingJob[]) {
   const events = d.finance || [];
   const voids = new Set(
     events.filter((e) => e.type === 'void').map((e) => e.doc),

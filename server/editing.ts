@@ -348,7 +348,7 @@ function progress(o: Output, tasks: Assignment[]) {
                         : 'Awaiting source files';
   return { completed, delivered, free, stage };
 }
-function describe(
+export function describe(
   j: EditingJob,
   data: StudioData,
   tasks: Assignment[],
@@ -451,7 +451,7 @@ function describe(
       : rows,
   };
 }
-function jobsFor(data: StudioData, stored: EditingJob[]) {
+export function jobsFor(data: StudioData, stored: EditingJob[]) {
   const keys = new Set(stored.map((j) => j.bookingId));
   return [
     ...stored,

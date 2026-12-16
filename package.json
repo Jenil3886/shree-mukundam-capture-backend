@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "node --env-file-if-exists=.env --watch --import tsx server/index.ts",
+    "dev": "NODE_ENV=development node --env-file-if-exists=.env --watch --import tsx server/index.ts",
     "dev:stack": "node scripts/dev-stack.mjs",
     "start": "NODE_ENV=production node --env-file-if-exists=.env build/server/index.js",
     "build": "tsc -p tsconfig.json",
