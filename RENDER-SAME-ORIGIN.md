@@ -36,11 +36,22 @@ selected category and story.
 
 ## Render build and environment settings
 
-Stage and verify the three source revisions together before any production roll
-out. The Render build script fetches public frontend repositories by exact
-commit SHA, and needs the revised frontend commits to be available on GitHub
-before a remote build. For a local rehearsal, point the script at already
+The canonical Render production build fetches the Studio `Production` branch
+once and builds its resolved commit. `STUDIO_GIT_REF` only pins non-production
+builds. The hosted portfolio editor still uses `PORTFOLIO_GIT_REF` for its
+approved revision. For a local rehearsal, point the script at already
 checked-out sources with `STUDIO_SOURCE_DIR` and `PORTFOLIO_SOURCE_DIR`.
+
+Set the Studio repository Actions secret `RENDER_STUDIO_DEPLOY_HOOK` to the
+deploy hook for the canonical API Web Service. The **Refresh hosted Studio**
+workflow triggers that service when Studio's `Production` branch changes and
+checks that its exact Studio commit is live. For coordinated API changes,
+land the compatible backend first and check both commit IDs after the Studio
+deployment. The backend repository continues to trigger its own Render build.
+
+Open `https://shree-capture-api.onrender.com/build-info.json` to verify the
+resolved Studio, backend, and portfolio commits in the served release. The build
+info and HTML are served with `no-store`. Content-hashed assets are immutable.
 
 **Existing API Web Service** (`shree-capture-api`):
 
@@ -58,7 +69,6 @@ SITE_ORIGIN=https://shree-capture.onrender.com
 SESSION_COOKIE_SAME_SITE=lax
 TRUST_PROXY_HOPS=1
 HOSTED_FRONTENDS_DIR=build/frontends
-STUDIO_GIT_REF=<full Studio commit SHA>
 PORTFOLIO_GIT_REF=<full public frontend commit SHA>
 ```
 
@@ -100,11 +110,10 @@ Public photography, enquiries and SEO routes continue to use the public site.
 Use `npm ci && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Studio access now uses the Express service directly. Keep the legacy Static Site active as a compatibility handoff for saved bookmarks and issued links.
 
 - Keep a **Rewrite** from `/*` to `/index.html` for existing bookmarks and email links.
-- Build the updated Studio frontend with
-  `VITE_STUDIO_CANONICAL_URL=https://shree-capture-api.onrender.com`.
-  It forwards page paths, query parameters and fragments to the canonical host
-  before making authentication requests. This also preserves token fragments in
-  older invitation and reset links. Do not set this option on the hosted build.
+- The build recognizes the legacy Render hostname and publishes a small handoff
+  page instead of a Studio application bundle. It forwards paths, query
+  parameters, and fragments to the canonical host, including token fragments
+  in older invitation and reset links.
 - The canonical Studio link is `https://shree-capture-api.onrender.com/studio/login`.
 
 Vite variables are build-time settings. Rebuild the affected Static Sites after

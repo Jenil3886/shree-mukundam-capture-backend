@@ -29,16 +29,34 @@ checkout() {
   git -C "$workspace" checkout -q --detach FETCH_HEAD
 }
 
+render_production=false
+if [ "${RENDER:-}" = true ] &&
+  [ "${RENDER_GIT_BRANCH:-}" = Production ] &&
+  [ "${RENDER_EXTERNAL_HOSTNAME:-}" = shree-capture-api.onrender.com ]; then
+  render_production=true
+fi
+
 studio=${STUDIO_SOURCE_DIR:-$scratch/studio}
 portfolio=${PORTFOLIO_SOURCE_DIR:-$scratch/portfolio}
-if [ -z "${STUDIO_SOURCE_DIR:-}" ]; then
+if [ "$render_production" = true ]; then
+  # Fetch the intended branch once in a fresh directory and build its exact tip.
+  studio=$scratch/studio
+  git init -q "$studio"
+  git -C "$studio" fetch -q --depth=1 https://github.com/Jenil3886/shree-mukundam-studio.git refs/heads/Production
+  git -C "$studio" checkout -q --detach FETCH_HEAD
+elif [ -z "${STUDIO_SOURCE_DIR:-}" ]; then
   checkout "$studio" shree-mukundam-studio "${STUDIO_GIT_REF:-}"
 fi
 if [ -z "${PORTFOLIO_SOURCE_DIR:-}" ]; then
   checkout "$portfolio" shree-mukundam-capture "${PORTFOLIO_GIT_REF:-}"
 fi
 
-# Build production output from pinned source. Both apps call the same /api.
+studio_commit=$(git -C "$studio" rev-parse HEAD)
+backend_commit=$(git -C "$backend_dir" rev-parse HEAD)
+portfolio_commit=$(git -C "$portfolio" rev-parse HEAD)
+printf 'Building hosted Studio %s with backend %s and portfolio %s\n' "$studio_commit" "$backend_commit" "$portfolio_commit"
+
+# Both authenticated apps call the same /api.
 (
   cd "$studio"
   npm ci --include=dev
@@ -52,6 +70,10 @@ fi
     VITE_PUBLIC_SITE_URL="$SITE_ORIGIN" VITE_PORTFOLIO_EDITOR_URL= \
     npm run build -- --base=/portfolio/ --outDir "$scratch/portfolio-dist"
 )
-mkdir -p "$frontend_dir/studio" "$frontend_dir/portfolio"
-cp -R "$scratch/studio-dist/." "$frontend_dir/studio/"
-cp -R "$scratch/portfolio-dist/." "$frontend_dir/portfolio/"
+printf '{"studioCommit":"%s","backendCommit":"%s","portfolioCommit":"%s"}\n' \
+  "$studio_commit" "$backend_commit" "$portfolio_commit" > "$scratch/studio-dist/build-info.json"
+# Replace only the two generated directories, after both builds succeed.
+mkdir -p "$frontend_dir"
+rm -rf -- "$frontend_dir/studio" "$frontend_dir/portfolio"
+mv "$scratch/studio-dist" "$frontend_dir/studio"
+mv "$scratch/portfolio-dist" "$frontend_dir/portfolio"

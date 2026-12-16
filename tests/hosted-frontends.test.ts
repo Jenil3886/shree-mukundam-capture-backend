@@ -19,8 +19,11 @@ async function fixtures() {
   const portfolio = join(root, 'portfolio');
   await mkdir(join(portfolio, 'images'), { recursive: true });
   await mkdir(studio);
+  await mkdir(join(studio, 'assets'));
   await Promise.all([
     writeFile(join(studio, 'index.html'), '<h1>Studio fixture</h1>'),
+    writeFile(join(studio, 'build-info.json'), '{"studioCommit":"fixture"}'),
+    writeFile(join(studio, 'assets', 'index-Ab1Cd2Ef.js'), 'export {};'),
     writeFile(join(portfolio, 'index.html'), '<h1>Portfolio fixture</h1>'),
     writeFile(join(portfolio, 'images', 'photo.jpg'), 'image fixture'),
   ]);
@@ -62,6 +65,15 @@ test('serves the two browser apps without masking API and asset errors', async (
     assert.equal(
       await (await fetch(base + '/images/photo.jpg')).text(),
       'image fixture',
+    );
+    const version = await fetch(base + '/build-info.json');
+    assert.equal(version.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await version.json(), { studioCommit: 'fixture' });
+    const bundle = await fetch(base + '/assets/index-Ab1Cd2Ef.js');
+    assert.equal(bundle.status, 200);
+    assert.equal(
+      bundle.headers.get('cache-control'),
+      'public, max-age=31536000, immutable',
     );
     for (const path of [
       '/assets/missing.js',

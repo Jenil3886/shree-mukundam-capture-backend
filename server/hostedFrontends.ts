@@ -32,8 +32,20 @@ export function mountHostedFrontends(app: Express, assets: HostedFrontends) {
         index: false,
         redirect: false,
         setHeaders(res, path) {
-          if (path.endsWith('.html'))
+          if (
+            path.endsWith('.html') ||
+            path === join(directory, 'build-info.json')
+          )
             res.setHeader('Cache-Control', 'no-store');
+          else if (
+            /^assets\/[^/]+-[\w-]{8}\.[\w]+$/.test(
+              path.slice(directory.length + 1),
+            )
+          )
+            res.setHeader(
+              'Cache-Control',
+              'public, max-age=31536000, immutable',
+            );
         },
       }),
     );
