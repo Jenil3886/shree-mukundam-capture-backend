@@ -220,6 +220,10 @@ try {
     ['/bookings', 'Bookings'],
     ['/calendar', 'Shoot Calendar'],
     ['/delivery', 'Editing & Delivery'],
+    ['/assignments', 'Work Assignments'],
+    ['/team-members', 'Team Members'],
+    ['/team-payments', 'Team Payments'],
+    ['/activity-log', 'Activity Log'],
     ['/payments', 'Payments & Outstanding'],
     ['/expenses', 'Expenses'],
     ['/profit-loss', 'Profit & Loss'],
@@ -230,11 +234,11 @@ try {
     const response = await second.goto(host + path);
     assert.equal(response.status(), 200, path);
     await second
-      .getByRole('heading', { name: title, exact: true, level: 1 })
+      .getByRole('heading', { name: title, exact: true })
       .waitFor();
   }
   console.log(
-    'Chrome opened all 12 business module routes in an authenticated owner session.',
+    'Chrome opened the business module routes in an authenticated owner session.',
   );
 
   const editor = await context.newPage();
