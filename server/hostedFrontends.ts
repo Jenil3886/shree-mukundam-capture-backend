@@ -16,6 +16,9 @@ function isPageNavigation(req: Request) {
 }
 
 export function mountHostedFrontends(app: Express, assets: HostedFrontends) {
+  app.get('/robots.txt', (_req, res) => {
+    res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+  });
   const studio = express.Router();
   const portfolio = express.Router();
   for (const [router, directory] of [

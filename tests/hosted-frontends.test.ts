@@ -66,6 +66,9 @@ test('serves the two browser apps without masking API and asset errors', async (
       await (await fetch(base + '/images/photo.jpg')).text(),
       'image fixture',
     );
+    const robots = await fetch(base + '/robots.txt');
+    assert.equal(robots.status, 200);
+    assert.match(await robots.text(), /^User-agent: \*\nDisallow: \/\n$/);
     const version = await fetch(base + '/build-info.json');
     assert.equal(version.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await version.json(), { studioCommit: 'fixture' });
@@ -153,6 +156,19 @@ test(
           body: JSON.stringify({ email, password }),
         });
       try {
+        for (const path of [
+          '/api/workspace/records',
+          '/api/workspace/documents/example',
+          '/api/workspace/team-payments/example',
+        ]) {
+          const privateResponse = await fetch(base + path);
+          assert.equal(privateResponse.status, 401, path);
+          assert.equal(
+            privateResponse.headers.get('x-robots-tag'),
+            'noindex, nofollow',
+            path,
+          );
+        }
         assert.equal(
           (await login('/api/workspace/login', publicOrigin)).status,
           403,

@@ -64,6 +64,7 @@ export async function createApp({
     }
   });
   app.use('/api', (req, res, next) => {
+    res.set('X-Robots-Tag', 'noindex, nofollow');
     const origin = req.get('Origin');
     const requestId = randomUUID();
     res.locals.requestId = requestId;
