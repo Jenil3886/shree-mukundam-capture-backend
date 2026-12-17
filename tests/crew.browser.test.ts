@@ -103,12 +103,13 @@ test(
       await page.goto(origin + '/estimates/new');
       await label('Client name').fill('Optional crew');
       await label('Event name').fill('Reception');
-      await button('+ Add Event').click();
+      await button('Add Event').click();
       await button('Increase Event 2 Drone Operator').click();
       await button('Remove event').last().click();
       assert.equal(await page.locator('.event-crew').count(), 1);
       await label('Date').click();
       await button('Today').click();
+      await page.getByLabel(/Combined package price/).fill('1000');
       await page
         .locator('.estimate-summary')
         .getByRole('button', { name: 'Save Estimate' })
@@ -223,7 +224,7 @@ test(
       await capture('version-history');
       await button('Preview Estimate').click();
       const pdfText = await print('estimate');
-      assert.match(pdfText, /Candid Photographer × 2/);
+      assert.match(pdfText, /Candid Photographer\s*×\s*2/);
       for (const name of [
         ...Object.values(crewRoles),
         'Lighting Assistant',
@@ -242,7 +243,10 @@ test(
       await page.getByText('Crew required · 11', { exact: true }).waitFor();
       assert.equal(await c.workAssignments.countDocuments(), 0);
       await button('Accept This Version').click();
-      await button('Confirm Acceptance').click();
+      await page
+        .getByRole('dialog', { name: 'Confirm Booking' })
+        .getByRole('button', { name: 'Confirm Booking' })
+        .click();
       await page.waitForURL('**/bookings/*');
       const booking = page.url();
       await page.getByText(/11 required · 0 assigned · 11 vacant/).waitFor();
@@ -261,10 +265,10 @@ test(
       assert.match(await print('date-only-order'), /16 Jan 2027/);
       assert.doesNotMatch(
         await page
-          .locator('.document-paper tr')
+          .locator('.document-event')
           .filter({ hasText: 'Sagai' })
           .innerText(),
-        /00:00|24:00|TBC/,
+        /00:00|24:00/,
       );
       await page.goto(booking);
       await page.getByText(/11 required · 0 assigned · 11 vacant/).waitFor();

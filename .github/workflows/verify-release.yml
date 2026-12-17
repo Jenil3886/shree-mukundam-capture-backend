@@ -20,4 +20,26 @@ jobs:
           cache: npm
       - run: npm ci --include=dev
       - run: npm run lint && npm run typecheck
-      - run: sh -n scripts/build-hosted-frontends.sh && npm run build && npm test
+      - run: sh -n scripts/build-hosted-frontends.sh && npm run build
+      - name: Start an isolated MongoDB replica set
+        run: |
+          docker run -d --name studio-test-mongo -p 127.0.0.1:37943:27017 mongo:7 --replSet ci
+          for ((attempt=1; attempt<=30; attempt++)); do
+            if docker exec studio-test-mongo mongosh --quiet --eval \
+              'rs.initiate({_id:"ci",members:[{_id:0,host:"localhost:27017"}]})'; then
+              break
+            fi
+            sleep 2
+          done
+          for ((attempt=1; attempt<=30; attempt++)); do
+            if docker exec studio-test-mongo mongosh --quiet --eval \
+              'quit(db.hello().isWritablePrimary ? 0 : 1)'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Test backend and data contracts
+        env:
+          IAM_TEST_MONGODB_URI: mongodb://127.0.0.1:37943/?directConnection=true
+        run: npm test

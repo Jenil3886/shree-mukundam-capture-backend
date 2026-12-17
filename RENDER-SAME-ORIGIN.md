@@ -64,7 +64,10 @@ tuple. A rebuild of an older backend commit may resolve newer frontend tips.
 Check the static sites at `https://studio-shreecapture.onrender.com/build-info.json`
 and `https://shree-capture.onrender.com/build-info.json`. In both static
 services' **Headers** settings, set `Cache-Control: no-cache` for
-`/build-info.json` and `/index.html`. Keep the `/*` → `/index.html` rewrite.
+`/build-info.json` and `/index.html`. In **Redirects/Rewrites**, save a
+**Rewrite** from `/*` to `/index.html` on each static service. A production
+probe found the public site's direct `/studio/login` route returning 404.
+Verify that path after saving the public site's rule.
 
 Open `https://shree-capture-api.onrender.com/build-info.json` to verify the
 resolved Studio, backend, and portfolio commits in the served release. The build
@@ -108,7 +111,7 @@ Web Service. Leave `HOSTED_FRONTENDS_DIR` unset on local API development.
 
 **Public Portfolio Static Site** (`shree-capture`)
 
-Use `npm ci && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Keep the `/*` → `/index.html`
+Use `npm ci --include=dev && npm run lint && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Keep the `/*` → `/index.html`
 SPA rewrite. Set:
 
 ```dotenv
@@ -123,7 +126,7 @@ Public photography, enquiries and SEO routes continue to use the public site.
 
 **Legacy Studio Static Site** (`studio-shreecapture`)
 
-Use `npm ci && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Studio access now uses the Express service directly. Keep the legacy Static Site active as a compatibility handoff for saved bookmarks and issued links.
+Use `npm ci --include=dev && npm run lint && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Studio access now uses the Express service directly. Keep the legacy Static Site active as a compatibility handoff for saved bookmarks and issued links.
 
 - Keep a **Rewrite** from `/*` to `/index.html` for existing bookmarks and email links.
 - The build recognizes the legacy Render hostname and publishes a small handoff
@@ -243,7 +246,7 @@ On a staging instance with a disposable database, verify:
    their original revisions. Inspect `/healthz` and API responses using
    `X-Request-ID` to locate the matching log entry.
 3. After a live rollout, revert the API service to the last working same-origin
-   release with its matching `STUDIO_GIT_REF` and `PORTFOLIO_GIT_REF` values.
+   deploy artifact and verify the matching frontend revisions in its manifest.
    Restore link variables and SPA rules if the canonical URL changed, and
    rebuild the Static Sites together. A release on the retired cross-site
    pair leaves Studio sign-in broken under third-party cookie restrictions.
