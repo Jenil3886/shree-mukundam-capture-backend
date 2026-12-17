@@ -356,6 +356,15 @@ export function applyCommand(
   command: WorkspaceCommand,
   actor: Actor,
 ): { data: StudioData; result: CommandResult } {
+  if (
+    actor.role !== 'owner' &&
+    command.type === 'payment.record' &&
+    command.kind !== 'Payment'
+  )
+    throw new WorkspaceError(
+      403,
+      'Owner approval required for financial reversals.',
+    );
   const next = structuredClone(data);
   if (actor.role === 'editor' && command.type !== 'delivery.update')
     throw new WorkspaceError(
@@ -415,6 +424,8 @@ export function applyCommand(
               'Estimate not found.',
             )
           : undefined;
+        if (q?.format === 'structured')
+          reject('Open structured estimate authoring.');
         if (q?.bookingId) reject('An accepted estimate is locked.');
         if (
           crewTotal(q?.versions.at(-1)?.events ?? []) &&
@@ -475,6 +486,10 @@ export function applyCommand(
           next.quotes.find((q) => q.id === command.id),
           'Estimate not found.',
         );
+        if (quote.format === 'structured')
+          reject(
+            'Structured booking conversion will require the agreed payment schedule integration.',
+          );
         if (quote.bookingId) {
           if (quote.accepted !== command.version)
             reject('A different version has already been accepted.');
@@ -512,6 +527,8 @@ export function applyCommand(
           next.quotes.find((q) => q.id === command.id),
           'Estimate not found.',
         );
+        if (quote.format === 'structured')
+          reject('Structured estimates are available as staff previews only.');
         const v = existing(
           quote.versions.find((v) => v.number === command.version),
           'Estimate version not found.',
@@ -561,6 +578,10 @@ export function applyCommand(
       case 'booking.change': {
         const booking = bookingFor(next, command.id);
         editBooking(booking);
+        if (booking.acceptedOn)
+          reject(
+            'Use accepted booking operations. Scope changes require an amendment.',
+          );
         const change = command.change;
         if (change.kind === 'cancel') booking.status = 'Cancelled';
         else {
@@ -628,6 +649,12 @@ export function applyCommand(
         return { id: shoot.id };
       }
       case 'shoot.crew': {
+        if (
+          next.bookings.some(
+            (b) => b.acceptedOn && b.events.some((e) => e.id === command.id),
+          )
+        )
+          reject('Use event work assignments.');
         const shoot = existing(
           allShoots(next).find((s) => s.id === command.id),
           'Shoot not found.',
@@ -652,6 +679,7 @@ export function applyCommand(
       }
       case 'delivery.update': {
         const b = bookingFor(next, command.bookingId);
+        if (b.acceptedOn) reject('Use Editing & Delivery.');
         editBooking(b);
         const item = existing(
           b.deliverables.find((d) => d.id === command.id),
@@ -699,6 +727,7 @@ export function applyCommand(
       }
       case 'payment.record': {
         const b = bookingFor(next, command.bookingId);
+        if (b.acceptedOn) reject('Use Billing to record structured payments.');
         if (
           (command.kind === 'Refund' && command.amount >= 0) ||
           (command.kind === 'Payment' && command.amount <= 0) ||

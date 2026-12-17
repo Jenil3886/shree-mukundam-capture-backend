@@ -1,8 +1,8 @@
+import type { QuotationRuntime } from '../server/quotationArtifacts.js';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { MongoClient } from 'mongodb';
-import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../server/app.js';
 import { studioCollections } from '../server/database.js';
@@ -31,7 +31,12 @@ export const draft = {
   },
 };
 
-export async function fixture(t: TestContext, studio?: string) {
+export async function fixture(
+  t: { after(cleanup: () => Promise<void>): void },
+  studio?: string,
+  quotation?: (origin: string) => QuotationRuntime | Promise<QuotationRuntime>,
+  portfolio?: string,
+) {
   const uri = process.env.IAM_TEST_MONGODB_URI!;
   const client = await MongoClient.connect(uri);
   const db = client.db('crew_test_' + randomUUID().replaceAll('-', ''));
@@ -83,18 +88,20 @@ export async function fixture(t: TestContext, studio?: string) {
   }
   const app = await createApp({
     db,
+    quotationRuntime: await quotation?.(origin),
     auth: {
-      origin: 'http://localhost:5175',
+      origin: portfolio ? origin : 'http://localhost:5175',
       studioOrigin: origin,
       secure: false,
       sameSite: 'lax',
     },
     workspaceAccess: { adminEmails: new Set() },
     ...(studio && {
-      hostedFrontends: { studio, portfolio: studio + '/unused' },
+      hostedFrontends: { studio, portfolio: portfolio ?? studio + '/unused' },
     }),
   });
   server.on('request', app);
+  server.once('close', () => app.emit('shutdown'));
   const cookies = new Map<string, string>();
   async function call(path: string, body?: object, role = 'owner') {
     const request = (endpoint: string, json?: object) =>

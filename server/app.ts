@@ -1,3 +1,18 @@
+import { addReviewIndex } from './readiness.js';
+import { reconciliation } from './reconciliation.js';
+import { bookingOperations } from './bookingOperations.js';
+import {
+  ensureQuotationIndexes,
+  quotationService,
+} from './quotationService.js';
+import {
+  localQuotationRuntime,
+  type QuotationRuntime,
+} from './quotationArtifacts.js';
+import {
+  publicQuotationRoutes,
+  staffQuotationRoutes,
+} from './quotationRoutes.js';
 import { randomUUID } from 'node:crypto';
 import {
   mountHostedFrontends,
@@ -30,6 +45,7 @@ export async function createApp({
   storage,
   trustProxy = 0,
   hostedFrontends,
+  quotationRuntime = localQuotationRuntime(),
 }: {
   db: Db;
   auth: WorkspaceAuthOptions;
@@ -37,13 +53,15 @@ export async function createApp({
   storage?: PhotoStorage;
   trustProxy?: number;
   hostedFrontends?: HostedFrontends;
+  quotationRuntime?: QuotationRuntime;
 }) {
   const app = express();
   const collections = studioCollections(db);
   await ensureStudioIndexes(collections);
   const migrated = await migrateStudioUsers(db, collections);
   if (migrated) console.info('Studio accounts migrated:', migrated);
-  await seedPhotoPlacements(collections.photos);
+  if (process.env.NODE_ENV !== 'production')
+    await seedPhotoPlacements(collections.photos);
   const workspace = workspaceAuth(
     collections,
     { ...auth, portfolioOnStudioOrigin: Boolean(hostedFrontends) },
@@ -52,7 +70,69 @@ export async function createApp({
   );
 
   app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    res.set({
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy-Report-Only':
+        "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; font-src 'self' data:",
+    });
+    if (
+      req.path.startsWith('/api/quotation') ||
+      req.path.startsWith('/api/workspace/quotations/operations')
+    ) {
+      const requestId = randomUUID();
+      res.locals.requestId = requestId;
+      res.set('X-Request-ID', requestId);
+      const start = performance.now();
+      res.once('finish', () => {
+        if (res.statusCode >= 400)
+          console.warn({
+            requestId,
+            event: req.path.startsWith('/api/quotation')
+              ? 'portal.failure'
+              : 'operations.failure',
+            status: res.statusCode,
+            durationMs: Math.round(performance.now() - start),
+          });
+      });
+    }
+    next();
+  });
   app.set('trust proxy', trustProxy);
+  if (quotationRuntime) {
+    await ensureQuotationIndexes(collections);
+    const quotations = quotationService(
+      collections,
+      db.client,
+      quotationRuntime,
+    );
+    const staff = staffQuotationRoutes(quotations);
+    if (process.env.NODE_ENV !== 'production')
+      staff.use(
+        '/operations',
+        await bookingOperations(db, collections, quotations, quotationRuntime),
+      );
+    if (process.env.NODE_ENV !== 'production') {
+      await addReviewIndex(db);
+      staff.use(
+        '/historical/review',
+        reconciliation(db, collections, quotationRuntime),
+      );
+    }
+    app.locals.staffQuotations = staff;
+    app.use(publicQuotationRoutes(quotations, collections, quotationRuntime));
+    const recover = () => {
+      void quotations
+        .recoverPending()
+        .catch(() => console.warn({ event: 'artifact.recovery.failure' }));
+    };
+    recover();
+    const timer = setInterval(recover, 30000);
+    timer.unref();
+    app.once('shutdown', () => clearInterval(timer));
+  }
+
   app.get('/livez', (_req, res) => res.status(200).json({ status: 'ok' }));
   app.get('/healthz', async (_req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -66,7 +146,7 @@ export async function createApp({
   app.use('/api', (req, res, next) => {
     res.set('X-Robots-Tag', 'noindex, nofollow');
     const origin = req.get('Origin');
-    const requestId = randomUUID();
+    const requestId = res.locals.requestId ?? randomUUID();
     res.locals.requestId = requestId;
     res.set('X-Request-ID', requestId);
     const area = req.path.split('/')[1]?.toLowerCase();
@@ -133,6 +213,11 @@ export async function createApp({
         )
       )
         return commandJson(req, res, next);
+      if (
+        req.path.startsWith('/workspace/structured-estimates/') ||
+        req.path.startsWith('/workspace/quotations/')
+      )
+        return memberJson(req, res, next);
       if (/^\/workspace\/commands\/?$/i.test(req.path))
         return commandJson(req, res, next);
       if (/^\/enquiries\/?$/i.test(req.path))

@@ -1,3 +1,4 @@
+import { structuredEstimateRoutes } from './structuredEstimateRoutes.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Collection, type MongoClient } from 'mongodb';
@@ -643,6 +644,22 @@ export function workspaceRecords(
       .set('Cache-Control', 'no-store')
       .json({ items: rows.slice(0, 20), more: rows.length > 20 });
   });
+  router.use('/quotations', (req, res, next) => {
+    const staff = req.app.locals.staffQuotations as RequestHandler | undefined;
+    if (staff) {
+      staff(req, res, next);
+      return;
+    }
+    if (req.method === 'GET' && req.path === '/status') {
+      res.json({ enabled: false });
+      return;
+    }
+    throw new WorkspaceError(404, 'Quotation lifecycle is unavailable.');
+  });
+  router.use(
+    '/structured-estimates',
+    structuredEstimateRoutes(collections, client),
+  );
   router.use('/team-payments', onlyOwner, teamPayRoutes(collections, client));
   router.use('/billing', billingRoutes(collections, client));
   router.use('/editing', editingRoutes(collections, client));

@@ -925,3 +925,98 @@ it('migrates a legacy password account and preserves its ID and credentials on r
     await client.close();
   }
 });
+
+import { fixture } from './crewFixture.js';
+
+it('protected draft checkpoints follow session revocation, suspension and role changes', async (t) => {
+  process.env.STUDIO_STRUCTURED_ESTIMATES = 'true';
+  const f = await fixture(t);
+  const { draftOwner } = await (
+    await f.call('session', undefined, 'manager')
+  ).json();
+  const scope = 'new:_:_';
+  const marker = {
+    owner: draftOwner,
+    scope,
+    previous: null,
+    revision: randomUUID(),
+    snapshot: null,
+  };
+  const route =
+    '/api/workspace/structured-estimates/catalog?' +
+    new URLSearchParams({
+      authoring: '1',
+      draftScope: scope,
+      draftOwner,
+    });
+  const login = async () => {
+    const response = await fetch(f.origin + '/api/workspace/login', {
+      method: 'POST',
+      headers: { Origin: f.origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'manager@example.test',
+        password: f.password,
+      }),
+    });
+    assert.equal(response.status, 200);
+    return response.headers.get('set-cookie')!.split(';')[0];
+  };
+  const access = (cookie: string, path = route, options: RequestInit = {}) =>
+    fetch(f.origin + path, {
+      ...options,
+      headers: {
+        Origin: f.origin,
+        Cookie: cookie,
+        'Content-Type': 'application/json',
+      },
+    });
+  const change = async (suffix: string, fields: object) => {
+    // This flow exercises the production route using disposable fixture accounts.
+    const ownerLogin = await fetch(f.origin + '/api/workspace/login', {
+      method: 'POST',
+      headers: { Origin: f.origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'owner@example.test',
+        password: f.password,
+      }),
+    });
+    const cookie = ownerLogin.headers.get('set-cookie')!.split(';')[0];
+    const response = await access(
+      cookie,
+      '/api/workspace/team/members/manager%40example.test/' + suffix,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ ...fields, currentPassword: f.password }),
+      },
+    );
+    assert.equal(response.status, 204, await response.text());
+  };
+  assert.equal(
+    (await f.call('structured-estimates/draft', marker, 'manager')).status,
+    200,
+  );
+  const first = await login();
+  assert.equal(
+    (await (await access(first)).json()).recovery.revision,
+    marker.revision,
+  );
+  assert.equal(
+    (await access(first, '/api/workspace/logout', { method: 'POST' })).status,
+    204,
+  );
+  assert.equal((await access(first)).status, 401);
+  const second = await login();
+  await change('status', { status: 'suspended' });
+  assert.equal((await access(second)).status, 401);
+  await change('status', { status: 'active' });
+  const third = await login();
+  assert.equal((await access(third)).status, 200);
+  await change('role', { role: 'portfolio-editor' });
+  assert.equal((await access(third)).status, 401);
+  const reduced = await login();
+  assert.equal((await access(reduced)).status, 403);
+  assert.equal(
+    (await f.c.estimateDrafts.findOne({ revision: marker.revision }))?.revision,
+    marker.revision,
+  );
+});

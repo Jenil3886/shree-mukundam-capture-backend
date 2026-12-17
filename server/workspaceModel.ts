@@ -48,6 +48,9 @@ export type Client = {
   address: string;
 };
 export type Shoot = {
+  resources?: string[];
+  completed?: string;
+  sourceId?: string;
   id: string;
   name: string;
   date: string;
@@ -78,6 +81,14 @@ export type Lead = {
   };
 };
 export type Quote = {
+  format?: 'structured';
+  structuredVersion?: number;
+  structuredSummary?: {
+    title: string;
+    clientName: string;
+    totalPaise: number;
+    date: string;
+  };
   id: string;
   clientId: string;
   versions: QuoteVersion[];
@@ -97,8 +108,18 @@ export type QuoteVersion = {
   change: string;
   date: string;
 };
-export type Milestone = { id: string; label: string; amount: number };
+export type Milestone = {
+  rule?: import('./commitments.js').Rule;
+  trigger?: string;
+  due?: string;
+  amountPaise?: number;
+  basis?: string;
+  id: string;
+  label: string;
+  amount: number;
+};
 export type Delivery = {
+  delivered?: string;
   id: string;
   name: string;
   owner: string;
@@ -113,6 +134,7 @@ export type Delivery = {
     | 'Delivered';
 };
 export type Booking = {
+  acceptedOn?: string;
   completedOn?: string;
   id: string;
   clientId: string;
@@ -184,6 +206,8 @@ export function paymentRows(data: StudioData, id: string) {
 }
 
 export type Payment = {
+  reservedFor?: string;
+  acceptedIssue?: string;
   clientId?: string;
   reference?: string;
   splits?: Split[];

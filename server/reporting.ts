@@ -259,7 +259,38 @@ export async function readReport(
             .find({}, { session, projection: { paper: 0 } })
             .sort({ seq: 1 })
             .toArray();
-          return economics(data, jobs, tasks, events);
+          const report = economics(data, jobs, tasks, events);
+          const structured = data.bookings.filter((b) => b.acceptedOn);
+          const plans = await c.estimateCostPlans
+            .find(
+              {
+                _id: {
+                  $in: structured.map((b) => b.estimateId + ':' + b.version),
+                },
+              },
+              { session },
+            )
+            .toArray();
+          for (const b of structured) {
+            const p = report.projects.find((x) => x.id === b.id)!;
+            const rows = plans.find(
+              (x) => x._id === b.estimateId + ':' + b.version,
+            )?.rows;
+            const estimate =
+              rows?.length && rows.every((x) => x.amountPaise !== null)
+                ? sum(rows.map((x) => x.amountPaise!))
+                : null;
+            if (estimate === null) p.reasons.push('Cost plan incomplete');
+            if (p.incurred === 0) p.reasons.push('Verify recorded costs');
+            Object.assign(p, {
+              estimate,
+              estimatedGross:
+                estimate !== null && p.value !== null
+                  ? p.value - estimate
+                  : null,
+            });
+          }
+          return report;
         }
         const today = ist(new Date());
         const profiles = await c.teamMembers

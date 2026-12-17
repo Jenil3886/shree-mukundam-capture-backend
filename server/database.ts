@@ -1,4 +1,9 @@
+import { quotationCollections } from './quotationService.js';
 import { type Db } from 'mongodb';
+import {
+  estimationCollections,
+  ensureEstimationIndexes,
+} from './structuredEstimateRoutes.js';
 import type { WorkspaceDocument } from './workspaceRecords.js';
 import type { SavedPhoto } from './photoContract.js';
 
@@ -73,6 +78,8 @@ export interface WorkspaceInvitation {
 
 export function studioCollections(db: Db) {
   return {
+    ...estimationCollections(db),
+    ...quotationCollections(db),
     photos: db.collection<PhotoDocument>('photoPlacements'),
     editingJobs:
       db.collection<import('./editing.js').EditingJob>('editingJobs'),
@@ -104,6 +111,7 @@ export type StudioCollections = ReturnType<typeof studioCollections>;
 
 export async function ensureStudioIndexes(collections: StudioCollections) {
   await Promise.all([
+    ensureEstimationIndexes(collections),
     ...[
       collections.workspaceSessions,
       collections.workspaceAccessLinks,

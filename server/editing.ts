@@ -1,3 +1,4 @@
+import { syncDates, type Workflow } from './commitments.js';
 import { captureAcceptance } from './teamPay.js';
 import { randomUUID as uid, createHash } from 'node:crypto';
 import { Router } from 'express';
@@ -180,6 +181,7 @@ type Batch = {
   };
 };
 type Output = z.infer<typeof spec> & {
+  workflow?: Workflow;
   id: string;
   legacy?: Delivery;
   selected?: number;
@@ -532,6 +534,8 @@ async function update(
   const booking = j.bookingId
     ? requireValue(data.bookings.find((b) => b.id === j.bookingId))
     : undefined;
+  if (booking?.acceptedOn && ['add', 'update', 'remove'].includes(op.type))
+    fail('Accepted deliverables require an amendment.');
   if (booking && booking.status !== 'Confirmed') fail('Booking is closed.');
   if (j.state === 'Cancelled') fail('Job cancelled.');
   if (op.type === 'state') {
@@ -815,6 +819,15 @@ async function update(
     log('Approved by ' + approver + ' · ' + approvedOn + ' · ' + method, ctx);
   }
   if (op.type === 'deliver') {
+    const dependency = o.workflow?.source.deadline?.anchor;
+    if (
+      dependency &&
+      ['dependency', 'selections'].includes(dependency) &&
+      !o.workflow?.trigger
+    )
+      fail('The owner must record the agreed client input before handoff.');
+    if (o.workflow?.trigger && op.delivered < o.workflow.trigger)
+      fail('Delivery precedes the recorded input.');
     if (
       !b.approval ||
       op.delivered < b.approval.approvedOn ||
@@ -998,6 +1011,7 @@ export function editingRoutes(c: StudioCollections, client: MongoClient) {
                 d.stage = 'Approved';
               else if (stage === 'Revision required') d.stage = 'In editing';
             }
+            syncDates(booking, job);
           }
         }
         for (const o of job.outputs)

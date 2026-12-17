@@ -128,6 +128,7 @@ function sum(xs: number[]) {
 const owner = (d: StudioData, p: Payment) =>
   p.clientId || d.bookings.find((b) => b.id === p.bookingId)?.clientId;
 function available(d: StudioData, p: Payment) {
+  if (p.reservedFor) return 0;
   const entries = d.payments.filter(
     (t) => t.id === p.id || t.reverses === p.id,
   );
@@ -194,6 +195,7 @@ export function report(d: StudioData, jobs: EditingJob[]) {
       id,
       client,
       name,
+      structured: !!booking?.acceptedOn,
       kind: booking ? 'Photography' : 'Editing',
       cancelled,
       settled: terms?.type === 'settle',
@@ -230,6 +232,12 @@ export function report(d: StudioData, jobs: EditingJob[]) {
       milestones: booking?.milestones.map((m) => ({
         id: m.id,
         label: m.label,
+        ...(m.rule && {
+          due: m.due,
+          rule: m.rule,
+          basis: m.basis,
+          amountPaise: m.amountPaise,
+        }),
         remaining: toPaise(m.amount) - toPaise(onMilestone(d, id, m.id)),
       })),
     };
@@ -285,6 +293,12 @@ export function post(
     client = must(d.clients.find((c) => c.id === body.client));
   if (!isOwner && ['reverse', 'void', 'settle', 'release'].includes(op.type))
     reject('Owner approval required.', 403);
+  if (
+    'project' in op &&
+    ['agreement', 'adjust', 'settle'].includes(op.type) &&
+    d.bookings.some((b) => b.id === op.project && b.acceptedOn)
+  )
+    reject('Accepted pricing requires an approved amendment.');
   const info = report(d, jobs),
     projects = info.projects.filter((p) => p.client === client.id),
     payments = info.payments.filter((p) => p.client === client.id);

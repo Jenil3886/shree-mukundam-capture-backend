@@ -187,6 +187,7 @@ try {
   server = app.listen(port, host, () => {
     console.log(`Studio server listening on ${host}:${port}`);
   });
+  server.once('close', () => app.emit('shutdown'));
   server.on('error', (error: NodeJS.ErrnoException) => {
     console.error(
       `HTTP server failed to listen (${error.code ?? 'unknown error'}). Verify PORT and HOST.`,

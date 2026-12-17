@@ -154,7 +154,11 @@ export function workspaceAuth(
   }
 
   function identity(account: WorkspaceAccount) {
-    return { email: account.emailNormalized, name: account.name };
+    return {
+      email: account.emailNormalized,
+      name: account.name,
+      draftOwner: String(account._id),
+    };
   }
 
   async function activeRole(
@@ -254,7 +258,11 @@ export function workspaceAuth(
       return;
     }
     const { session, account, actor } = resolved;
-    res.locals.workspaceActor = { ...actor, email: session.email };
+    res.locals.workspaceActor = {
+      ...actor,
+      email: session.email,
+      accountId: String(account._id),
+    };
     res.locals.currentSessionId = session._id;
     res.locals.ownerSession = {
       authenticated: true,
