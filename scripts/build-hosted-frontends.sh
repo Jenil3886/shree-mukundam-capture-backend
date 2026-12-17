@@ -38,16 +38,21 @@ fi
 
 studio=${STUDIO_SOURCE_DIR:-$scratch/studio}
 portfolio=${PORTFOLIO_SOURCE_DIR:-$scratch/portfolio}
+checkout_production() {
+  git init -q "$1"
+  git -C "$1" fetch -q --depth=1 "https://github.com/Jenil3886/$2.git" refs/heads/Production
+  git -C "$1" checkout -q --detach FETCH_HEAD
+}
+
 if [ "$render_production" = true ]; then
-  # Fetch the intended branch once in a fresh directory and build its exact tip.
   studio=$scratch/studio
-  git init -q "$studio"
-  git -C "$studio" fetch -q --depth=1 https://github.com/Jenil3886/shree-mukundam-studio.git refs/heads/Production
-  git -C "$studio" checkout -q --detach FETCH_HEAD
+  portfolio=$scratch/portfolio
+  checkout_production "$studio" shree-mukundam-studio
+  checkout_production "$portfolio" shree-mukundam-capture
 elif [ -z "${STUDIO_SOURCE_DIR:-}" ]; then
   checkout "$studio" shree-mukundam-studio "${STUDIO_GIT_REF:-}"
 fi
-if [ -z "${PORTFOLIO_SOURCE_DIR:-}" ]; then
+if [ "$render_production" = false ] && [ -z "${PORTFOLIO_SOURCE_DIR:-}" ]; then
   checkout "$portfolio" shree-mukundam-capture "${PORTFOLIO_GIT_REF:-}"
 fi
 
@@ -60,12 +65,19 @@ printf 'Building hosted Studio %s with backend %s and portfolio %s\n' "$studio_c
 (
   cd "$studio"
   npm ci --include=dev
+  if [ "$render_production" = true ]; then
+    npm run lint
+    npm test
+  fi
   VITE_API_BASE_URL=/api VITE_STUDIO_CANONICAL_URL= VITE_PORTFOLIO_URL="$SITE_ORIGIN" VITE_PORTFOLIO_EDITOR_URL=/portfolio/ \
     npm run build -- --outDir "$scratch/studio-dist"
 )
 (
   cd "$portfolio"
   npm ci --include=dev
+  if [ "$render_production" = true ]; then
+    npm run lint
+  fi
   VITE_API_BASE_URL=/api VITE_STUDIO_URL="$STUDIO_ORIGIN" \
     VITE_PUBLIC_SITE_URL="$SITE_ORIGIN" VITE_PORTFOLIO_EDITOR_URL= \
     npm run build -- --base=/portfolio/ --outDir "$scratch/portfolio-dist"

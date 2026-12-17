@@ -36,18 +36,35 @@ selected category and story.
 
 ## Render build and environment settings
 
-The canonical Render production build fetches the Studio `Production` branch
-once and builds its resolved commit. `STUDIO_GIT_REF` only pins non-production
-builds. The hosted portfolio editor still uses `PORTFOLIO_GIT_REF` for its
-approved revision. For a local rehearsal, point the script at already
+The canonical Render production build fetches Studio and the public portfolio
+from their `Production` branches once per release, records both exact revisions,
+and builds them with their committed lockfiles. `STUDIO_GIT_REF` and
+`PORTFOLIO_GIT_REF` pin non-production builds. For a local rehearsal, point the script at already
 checked-out sources with `STUDIO_SOURCE_DIR` and `PORTFOLIO_SOURCE_DIR`.
 
-Set the Studio repository Actions secret `RENDER_STUDIO_DEPLOY_HOOK` to the
-deploy hook for the canonical API Web Service. The **Refresh hosted Studio**
-workflow triggers that service when Studio's `Production` branch changes and
-checks that its exact Studio commit is live. For coordinated API changes,
-land the compatible backend first and check both commit IDs after the Studio
-deployment. The backend repository continues to trigger its own Render build.
+Set `RENDER_STUDIO_DEPLOY_HOOK` in **Settings → Secrets and variables →
+Actions → Repository secrets** in both frontend GitHub repositories. Use the
+existing canonical API Web Service hook from **Render → shree-capture-api →
+Settings → Deploy Hook**. Store the hook directly in GitHub. Frontend CI
+triggers that service after its checks pass and verifies the commit on the
+canonical and static surfaces. Leave the static services on **On Commit**:
+waiting for the entire workflow would deadlock the job that verifies the
+static deploy. Gate static builds in Render by using
+`npm ci --include=dev && npm run lint && npm run build` in both services.
+Set the backend to **After CI Checks Pass**, using its independent verification
+workflow. Keep the root directory blank, branch `Production`, and no restrictive
+build filters on all three services.
+
+For coordinated API changes, ship backward-compatible backend support first.
+Verify the backend revision, then push the frontend. Keep support for the old
+contract until all three live manifests agree with the intended release. For a
+rollback, use Render's existing release artifacts and check the full revision
+tuple. A rebuild of an older backend commit may resolve newer frontend tips.
+
+Check the static sites at `https://studio-shreecapture.onrender.com/build-info.json`
+and `https://shree-capture.onrender.com/build-info.json`. In both static
+services' **Headers** settings, set `Cache-Control: no-cache` for
+`/build-info.json` and `/index.html`. Keep the `/*` → `/index.html` rewrite.
 
 Open `https://shree-capture-api.onrender.com/build-info.json` to verify the
 resolved Studio, backend, and portfolio commits in the served release. The build
@@ -69,7 +86,6 @@ SITE_ORIGIN=https://shree-capture.onrender.com
 SESSION_COOKIE_SAME_SITE=lax
 TRUST_PROXY_HOPS=1
 HOSTED_FRONTENDS_DIR=build/frontends
-PORTFOLIO_GIT_REF=<full public frontend commit SHA>
 ```
 
 Keep `PORT` managed by Render and use `HOST=0.0.0.0` (the default). Preserve
