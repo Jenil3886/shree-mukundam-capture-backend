@@ -167,6 +167,123 @@ test(
       403,
     );
 
+    await t.test(
+      'private self-service profile uses the linked ID and cannot change access',
+      async () => {
+        const linked = await call('session', editor);
+        assert.equal(linked.headers.get('cache-control'), 'no-store');
+        assert.equal((await linked.json()).name, 'Legacy');
+        await users.updateOne(
+          { _id: 'editor@example.test' },
+          { $set: { name: 'editor' } },
+        );
+        assert.equal(
+          (await (await call('session', editor)).json()).name,
+          'Legacy',
+        );
+        await users.updateOne(
+          { _id: 'editor@example.test' },
+          { $unset: { name: '' } },
+        );
+        assert.equal((await call('profile', '', { name: 'Name' })).status, 401);
+        for (const patch of [
+          { role: 'owner' },
+          { permissions: ['admin'] },
+          { firstName: '' },
+          { about: 'x'.repeat(301) },
+          { mobile: '+000012345678' },
+          { email: 'owner@example.test' },
+          { memberId: id },
+          { photo: 'bad' },
+        ])
+          assert.equal(
+            (
+              await call('profile', portfolio, {
+                name: 'Test',
+                firstName: 'Test',
+                ...patch,
+              })
+            ).status,
+            422,
+          );
+        const details = {
+          name: 'Test Person',
+          firstName: 'Test',
+          lastName: 'Person',
+          designation: 'Editor',
+          about: 'Editing',
+          mobile: '+44 7700 900123',
+        };
+        const png = await sharp({
+          create: { width: 80, height: 100, channels: 3, background: 'blue' },
+        })
+          .png()
+          .withMetadata()
+          .toBuffer();
+        const photo = 'data:image/png;base64,' + png.toString('base64');
+        const oversized = await sharp({
+          create: { width: 2001, height: 2000, channels: 3, background: 'red' },
+        })
+          .png()
+          .toBuffer();
+        for (const bad of [
+          photo.replace('png', 'jpeg'),
+          'data:image/png;base64,' + oversized.toString('base64'),
+          'x'.repeat(400001),
+        ]) {
+          assert.equal(
+            (await call('profile', portfolio, { ...details, photo: bad }))
+              .status,
+            422,
+          );
+        }
+        assert.equal(
+          (await call('profile', portfolio, { ...details, photo })).status,
+          200,
+        );
+        const saved = await (
+          await call('session', await login('portfolio-editor'))
+        ).json();
+        assert.deepEqual(saved.profile, {
+          firstName: 'Test',
+          lastName: 'Person',
+          designation: 'Editor',
+          about: 'Editing',
+          mobile: '+447700900123',
+        });
+        const meta = await sharp(
+          Buffer.from(saved.photo.split(',')[1], 'base64'),
+        ).metadata();
+        assert.equal(meta.format, 'webp');
+        assert.equal(meta.width, 144);
+        assert.equal(meta.exif, undefined);
+        assert.equal(
+          (await (await call('session', editor)).json()).profile,
+          undefined,
+        );
+        assert.equal(
+          (
+            await call('profile', await login('portfolio-editor'), {
+              ...details,
+              photo: '',
+            })
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await (
+              await call('session', await login('portfolio-editor'))
+            ).json()
+          ).photo,
+          '',
+        );
+        assert.equal(saved.name, 'Test Person');
+        assert.equal(saved.role, 'portfolio-editor');
+        assert.equal((await teamMembers.findOne({ _id: id }))?.name, 'Legacy');
+      },
+    );
+
     const ledger = async () => {
       const r = await call('team-payments', owner);
       assert.equal(r.status, 200);
@@ -409,6 +526,35 @@ test(
           status,
         });
         const early = await write({ ...plan, leadMinutes: 1 });
+        const filters = new URLSearchParams({
+          memberId: id,
+          projectId: booking.id,
+          role: plan.role,
+          status: 'Planned',
+          kind: 'booking',
+          from: first.date,
+          to: first.date,
+          q: 'assistant',
+          page: '1',
+          size: '10',
+        });
+        const filtered = () => 'assignments?' + filters;
+        for (const cookie of [owner, manager]) {
+          const response = await call(filtered(), cookie);
+          assert.equal(response.status, 200);
+          const result = await response.json();
+          assert.equal(result.total, 1);
+          assert.equal(result.items[0]._id, early);
+        }
+        for (const cookie of [editor, portfolio])
+          assert.equal((await call(filtered(), cookie)).status, 403);
+        filters.set('page', '2');
+        assert.equal(
+          (await (await call(filtered(), manager)).json()).items.length,
+          0,
+        );
+        filters.set('from', '2026-12-16');
+        assert.equal((await call(filtered(), owner)).status, 422);
         await write(advance(early), 422);
         await write({ ...plan, memberId: profile.id }, 422);
         assert.equal(
@@ -1935,6 +2081,137 @@ test(
           earned: sum(report.costs.map((c) => c.earned)),
           due: sum(report.costs.map((c) => c.due)),
         });
+      },
+    );
+
+    await t.test(
+      'member catalogue isolates designations, preserves legacy capabilities and safely archives',
+      async () => {
+        const endpoint = 'members/catalogue';
+        const role = { kind: 'role', label: '  Floor   Manager ' };
+        const skill = { kind: 'skill', label: 'Sound Design' };
+        assert.equal((await call(endpoint, manager, role)).status, 403);
+        assert.equal((await call(endpoint, editor)).status, 403);
+        for (const label of ['Video Editing', 'video   EDITOR', 'Custom'])
+          assert.equal(
+            (await call(endpoint, owner, { ...skill, label })).status,
+            409,
+          );
+        const responses = await Promise.all([
+          call(endpoint, owner, role),
+          call(endpoint, owner, role),
+        ]);
+        assert.deepEqual(responses.map((r) => r.status).sort(), [201, 409]);
+        assert.equal((await call(endpoint, owner, skill)).status, 201);
+        assert.equal(
+          (await call(endpoint, owner, { ...skill, label: 'sound   DESIGN' }))
+            .status,
+          409,
+        );
+        const list = await (await call(endpoint, owner)).json();
+        assert.ok(
+          list.some((o: { label: string }) => o.label === 'Floor Manager'),
+        );
+        const before = await users
+          .find({}, { projection: { role: 1, memberId: 1 } })
+          .toArray();
+        const body = {
+          ...item,
+          name: 'Catalogue review',
+          studioRole: 'Owner',
+          skills: ['Video', skill.label],
+        };
+        const result = await call('members', owner, body);
+        assert.equal(result.status, 201);
+        const memberId = (await result.json()).id;
+        const route = 'members/' + memberId;
+        assert.equal(
+          (
+            await workspaceData.findOne({ _id: 'studio' })
+          )?.data.settings.team.find((m) => m.id === memberId)?.role,
+          'Freelancer',
+        );
+        assert.equal(
+          (await call(endpoint, manager, { ...skill, archived: true }, 'PUT'))
+            .status,
+          403,
+        );
+        assert.equal(
+          (await call(endpoint, owner, { ...skill, archived: true }, 'PUT'))
+            .status,
+          204,
+        );
+        assert.equal((await call('members', owner, body)).status, 422);
+        const { studioRole, ...legacy } = body;
+        assert.equal(
+          (await call(route, owner, { ...legacy, revision: 1 }, 'PUT')).status,
+          200,
+        );
+        const saved = await (await call(route, owner)).json();
+        assert.equal(saved.studioRole, studioRole);
+        assert.deepEqual(saved.roles, item.roles);
+        assert.deepEqual(saved.skills, body.skills);
+        const schedule = await (
+          await call('assignments/schedule?month=2026-12', manager)
+        ).json();
+        const candidate = schedule.members.find(
+          (m: { _id: string }) => m._id === memberId,
+        );
+        assert.deepEqual(candidate.roles, item.roles);
+        assert.deepEqual(candidate.skills, body.skills);
+        assert.equal(candidate.studioRole, undefined);
+        assert.deepEqual(
+          (await ledger()).members.find(
+            (m: { id: string }) => m.id === memberId,
+          ).skills,
+          body.skills,
+        );
+        assert.ok(
+          (
+            await (
+              await call('members?q=owner&role=Sound%20Design', owner)
+            ).json()
+          ).items.some((m: { id: string }) => m.id === memberId),
+        );
+        assert.equal(
+          (await call(endpoint, owner, { ...skill, archived: false }, 'PUT'))
+            .status,
+          204,
+        );
+        assert.equal(
+          (
+            await call(
+              route,
+              owner,
+              { ...body, studioRole: 'Floor Manager', revision: 2 },
+              'PUT',
+            )
+          ).status,
+          200,
+        );
+        assert.deepEqual(
+          await users
+            .find({}, { projection: { role: 1, memberId: 1 } })
+            .toArray(),
+          before,
+        );
+      },
+    );
+    await t.test(
+      'revoke all checks the password and invalidates independent sessions only for this account',
+      async () => {
+        const second = await login('owner');
+        assert.notEqual(owner, second);
+        const revoke = (currentPassword: string) =>
+          call('sessions/revoke-all', owner, { currentPassword });
+        assert.equal((await revoke('incorrect')).status, 403);
+        for (const cookie of [owner, second])
+          assert.equal((await call('session', cookie)).status, 200);
+        assert.equal((await revoke(password)).status, 204);
+        // Replay the original cookies independently of the browser's cookie clearing.
+        for (const cookie of [owner, second])
+          assert.equal((await call('session', cookie)).status, 401);
+        assert.equal((await call('session', manager)).status, 200);
       },
     );
   },

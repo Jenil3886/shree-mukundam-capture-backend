@@ -205,6 +205,7 @@ export async function createApp({
   app.use(
     '/api',
     (req, res, next) => {
+      if (req.path === '/workspace/profile') return memberJson(req, res, next);
       if (/^\/workspace\/members(?:\/[^/]+)?\/?$/i.test(req.path))
         return memberJson(req, res, next);
       if (

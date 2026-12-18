@@ -1,3 +1,8 @@
+import {
+  catalogueRoutes,
+  validateCatalogue,
+  skillLabel,
+} from './memberCatalogue.js';
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { MongoServerError, type MongoClient } from 'mongodb';
@@ -25,6 +30,7 @@ const details = z.strictObject({
     .regex(/^[+0-9() .-]*$/),
   email: z.union([z.email().max(254), z.literal('')]),
   joined: z.union([date, z.literal('')]),
+  studioRole: z.string().max(64).optional(),
   roles: tags,
   skills: tags,
   notes: z.string().trim().max(2000),
@@ -147,15 +153,24 @@ function workFor(data: StudioData, member: Legacy) {
   }
   return work.sort((a, b) => a.date.localeCompare(b.date));
 }
-async function thumbnail(value: string) {
+export async function thumbnail(value: string) {
   if (!value) return '';
   try {
-    if (!/^data:image\/(webp|png|jpeg);base64,/.test(value)) throw Error();
-    const img = sharp(Buffer.from(value.split(',')[1], 'base64'), {
+    const match =
+      /^data:image\/(webp|png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
+    if (!match || value.includes('\n')) throw Error();
+    const img = sharp(Buffer.from(match[2], 'base64'), {
       limitInputPixels: 4000000,
     });
     const meta = await img.metadata();
-    if (!['webp', 'png', 'jpeg'].includes(meta.format) || (meta.pages ?? 1) > 1)
+    if (
+      meta.format !== match[1] ||
+      !meta.width ||
+      !meta.height ||
+      meta.width > 4096 ||
+      meta.height > 4096 ||
+      (meta.pages ?? 1) > 1
+    )
       throw Error();
     const bytes = await img
       .rotate()
@@ -170,6 +185,7 @@ async function thumbnail(value: string) {
 
 export function memberRoutes(
   {
+    memberCatalogue,
     teamMembers,
     workspaceData,
     users,
@@ -194,6 +210,7 @@ export function memberRoutes(
       );
     next();
   });
+  router.use('/catalogue', catalogueRoutes({ memberCatalogue, teamMembers }));
   router.get('/', async (req, res) => {
     const parsed = query.safeParse(req.query);
     if (!parsed.success)
@@ -244,7 +261,7 @@ export function memberRoutes(
     const rows = data.settings.team
       .map((m) => {
         const p = profiles.get(m.id) ?? fromRoster(m);
-        p.roles.forEach((r) => roles.add(r));
+        [...p.roles, ...p.skills].forEach((r) => roles.add(r));
         const booked =
           reservedIds.has(m.id) ||
           workFor(data, m).some(
@@ -272,6 +289,8 @@ export function memberRoutes(
           name: p.name,
           rosterName: m.name,
           type: p.type,
+          studioRole: p.studioRole,
+          skillLabels: [...new Set([...p.roles, ...p.skills].map(skillLabel))],
           roles: p.roles,
           skills: p.skills,
           phone: p.phone,
@@ -289,10 +308,15 @@ export function memberRoutes(
               p.phone,
               p.email,
               ...p.roles,
+              ...p.skillLabels,
+              p.studioRole || '',
               ...p.skills,
             ].some((v) => key(v).includes(key(q)))) &&
           (!type || p.type === type) &&
-          (!role || p.roles.includes(role)) &&
+          (!role ||
+            p.roles.includes(role) ||
+            p.skills.includes(role) ||
+            p.skillLabels.includes(role)) &&
           (!status || p.active === (status === 'active')) &&
           (!availability || availability === p.availability),
       )
@@ -381,6 +405,8 @@ export function memberRoutes(
     res.json({
       id: m.id,
       name: p.name,
+      studioRole: p.studioRole,
+      skillLabels: [...new Set([...p.roles, ...p.skills].map(skillLabel))],
       roles: p.roles,
       skills: p.skills,
       type: p.type,
@@ -461,6 +487,7 @@ export function memberRoutes(
             { _id: 'studio', data, revision: 1, replays: [] },
             { session },
           );
+        await validateCatalogue(memberCatalogue, session, fields);
         await teamMembers.insertOne(
           { ...fields, _id: id, photo: image, revision: 1 },
           { session },
@@ -494,6 +521,7 @@ export function memberRoutes(
             409,
             'Member changed. Reopen the profile before saving.',
           );
+        await validateCatalogue(memberCatalogue, session, fields, old);
         if (editorSlot && m.role !== 'Editor') {
           if (
             m.role !== 'Freelancer' ||

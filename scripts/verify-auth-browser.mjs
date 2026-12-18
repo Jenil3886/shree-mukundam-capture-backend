@@ -227,7 +227,8 @@ try {
     ['/payments', 'Payments & Outstanding'],
     ['/expenses', 'Expenses'],
     ['/profit-loss', 'Profit & Loss'],
-    ['/settings', 'Studio Settings & Team Access'],
+    ['/settings', 'Settings'],
+    ['/profile', 'My Profile'],
     ['/team', 'Team & Access'],
     ['/media', 'Website photos'],
   ]) {
@@ -236,6 +237,11 @@ try {
     await second
       .getByRole('heading', { name: title, exact: true })
       .waitFor();
+    if (path === '/settings') {
+      await second
+        .getByRole('link', { name: 'Studio Details', exact: true })
+        .waitFor();
+    }
   }
   console.log(
     'Chrome opened the business module routes in an authenticated owner session.',

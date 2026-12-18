@@ -875,7 +875,15 @@ export function assignmentRoutes(c: StudioCollections, client: MongoClient) {
     const members = await c.teamMembers
       .find(
         {},
-        { projection: { name: 1, roles: 1, unavailable: 1, active: 1 } },
+        {
+          projection: {
+            name: 1,
+            roles: 1,
+            skills: 1,
+            unavailable: 1,
+            active: 1,
+          },
+        },
       )
       .toArray();
     res.json({ items, members });

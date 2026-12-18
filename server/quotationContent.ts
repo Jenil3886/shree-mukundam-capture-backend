@@ -6,7 +6,7 @@ import { WorkspaceError } from './workspaceCommands.js';
 
 export const checksum = (value: Buffer | string) =>
   createHash('sha256').update(value).digest('hex');
-export const templateVersion = 'shree-editorial-3';
+export const templateVersion = 'shree-editorial-4';
 export const acknowledgement =
   'I approve this quotation revision, its scope, payment schedule and terms.';
 const text = z.string().trim().max(4000);
@@ -255,14 +255,42 @@ export function prepareQuotation(
         }),
       ),
     })),
+    ...(draft.proposal && {
+      proposal: {
+        sections: draft.proposal.sections.filter((s) => s.enabled && s.text),
+        photos: draft.proposal.portfolio ? draft.proposal.photos : [],
+        contacts: draft.proposal.contacts,
+        ...(draft.proposal.contacts && {
+          ...(draft.proposal.instagram && {
+            instagram: draft.proposal.instagram,
+          }),
+          ...(draft.proposal.youtube && { youtube: draft.proposal.youtube }),
+          ...(draft.proposal.maps && { maps: draft.proposal.maps }),
+        }),
+      },
+    }),
     outputs: draft.deliverables.map((item) => ({
       name: item.name,
       quantity: item.quantity,
       unit: item.unit,
+      ...(item.description && { description: item.description }),
+      ...(item.category && { category: item.category }),
       scope:
-        draft.events.find((event) => event.id === item.eventId)?.name ??
-        'Complete assignment',
-      specifications: Object.entries(item.specifications)
+        item.coverageMode === 'all'
+          ? 'All booked functions'
+          : item.coverageMode === 'combined'
+            ? 'Combined coverage'
+            : item.coverageMode === 'selected'
+              ? draft.events
+                  .filter((e) => item.eventIds?.includes(e.id))
+                  .map((e) => e.name + ' (' + e.date + ')')
+                  .join(', ')
+              : (draft.events.find((e) => e.id === item.eventId)?.name ?? ''),
+      specifications: Object.entries({
+        ...item.specifications,
+        'editing style': item.editingStyle || undefined,
+        'aspect ratio': item.aspectRatio || undefined,
+      })
         .filter(([, value]) => value !== undefined)
         .map(([label, value]) => ({ label, value: String(value) })),
       deliveryMethod: item.deliveryMethod,
@@ -273,16 +301,27 @@ export function prepareQuotation(
     })),
     pricing: {
       basePaise: draft.basePaise,
-      lines: draft.lines.map((item, index) => ({
-        name: item.name,
-        treatment: item.state,
-        quantity: item.quantity,
-        unit: item.unit,
-        unitPaise: item.unitPaise,
-        quotedPaise: totals.priced[index].quotedPaise,
-        scope:
-          draft.events.find((event) => event.id === item.eventId)?.name ?? '',
-      })),
+      lines: draft.lines
+        .map((item, index) => ({
+          name: item.name,
+          treatment: item.state,
+          ...(item.onRequest && { onRequest: true }),
+          ...(item.description && { description: item.description }),
+          ...(item.details && { details: item.details }),
+          ...(item.duration && { duration: item.duration }),
+          ...(item.photo && { photo: item.photo }),
+          quantity: item.quantity,
+          unit: item.unit,
+          unitPaise: item.unitPaise,
+          quotedPaise: totals.priced[index].quotedPaise,
+          scope:
+            draft.events.find((event) => event.id === item.eventId)?.name ?? '',
+        }))
+        .filter(
+          (l) =>
+            l.treatment !== 'optional' ||
+            draft.proposal?.optionalServices !== false,
+        ),
       subtotalPaise: totals.subtotalPaise,
       discountPaise: totals.discountPaise,
       taxPaise: totals.taxPaise,

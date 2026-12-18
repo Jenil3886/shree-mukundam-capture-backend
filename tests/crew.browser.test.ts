@@ -135,9 +135,12 @@ test(
       await page.goto(origin + '/calendar');
       const calendarEntry = page
         .locator('a[href="/calendar/' + calendarId + '"]')
-        .filter({ hasText: 'All day' });
+        .filter({ visible: true, hasText: 'Date-only calendar shoot' });
       await calendarEntry.waitFor();
-      assert.doesNotMatch(await calendarEntry.innerText(), /00:00|24:00/);
+      assert.doesNotMatch(
+        await calendarEntry.innerText(),
+        /\d{1,2}:\d{2}|All day/i,
+      );
       await calendarEntry.click();
       await button('Reschedule').click();
       await page.getByLabel('Venue', { exact: true }).fill('New venue');

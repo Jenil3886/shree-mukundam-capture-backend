@@ -13,6 +13,7 @@ import {
 } from './quotationContent.js';
 import {
   quotationBody,
+  documentHtml,
   portalCss,
   portalHtml,
   portalScript,
@@ -96,7 +97,14 @@ export function staffQuotationRoutes(service: QuotationService) {
     res.json(await service.saveSettings(actor(res), revision, value));
   });
   router.post('/preview', async (req, res) => {
-    res.json(await service.preview(actor(res), parse(issueInput, req.body)));
+    const preview = await service.preview(
+      actor(res),
+      parse(issueInput, req.body),
+    );
+    res.json({
+      ...preview,
+      previewHtml: documentHtml(preview, '/quotation/logo.png'),
+    });
   });
   router.post('/issue', async (req, res) => {
     res.json(await service.issue(actor(res), parse(issueInput, req.body)));
@@ -275,7 +283,7 @@ export function publicQuotationRoutes(
       ...value,
       canAccept: value.decide && !!runtime.verifier,
       ...(value.content && {
-        html: quotationBody(value.content, '/quotation/logo.png'),
+        html: quotationBody(value.content, '/quotation/logo.png', true),
       }),
     });
   });

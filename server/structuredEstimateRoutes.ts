@@ -376,6 +376,11 @@ export function structuredEstimateRoutes(
         'variant names',
       );
     }
+    if (
+      item.kind === 'service' &&
+      [item, ...item.variants].some((v) => v.onRequest && v.unitPaise)
+    )
+      invalid('Request-only prices must be zero.');
     if (item.kind === 'package') validateScope(item.scope);
     if (item.kind === 'terms')
       unique(
@@ -406,6 +411,22 @@ export function structuredEstimateRoutes(
           { id: key, head: true },
           { session },
         );
+        if (
+          item.kind === 'proposal' &&
+          !item.archived &&
+          item.preset === 'Studio default' &&
+          (await estimateCatalog.findOne(
+            {
+              head: true,
+              'value.kind': 'proposal',
+              'value.preset': 'Studio default',
+              'value.archived': false,
+              id: { $ne: key },
+            },
+            { session },
+          ))
+        )
+          conflict('Edit or archive the existing studio default first.');
         if (body.id && !current) notFound('Catalogue record not found.');
         if (current && current.value.kind !== item.kind)
           invalid('Catalogue type cannot change.');
@@ -612,6 +633,32 @@ export function structuredEstimateRoutes(
           references.set(key, record.value);
           return record.value;
         }
+        if (author.role !== 'owner') {
+          const approved = new Set(
+            [prior, basedOn].flatMap(
+              (v) => v?.estimate.proposal?.photos.map((p) => p.jpeg) ?? [],
+            ),
+          );
+          if (estimate.proposal?.photos.length) {
+            const templates = await estimateCatalog
+              .find(
+                {
+                  head: true,
+                  'value.kind': 'proposal',
+                  'value.archived': false,
+                },
+                { session },
+              )
+              .toArray();
+            for (const t of templates)
+              if (t.value.kind === 'proposal')
+                for (const p of t.value.proposal.photos) approved.add(p.jpeg);
+            if (estimate.proposal.photos.some((p) => !approved.has(p.jpeg)))
+              invalid('Choose approved portfolio photographs.');
+          }
+          if (estimate.lines.some((l) => l.photo && !l.master))
+            invalid('Choose a catalogue service for the image.');
+        }
         if (estimate.package) {
           const pack = await master(estimate.package, 'package');
           if (pack.kind === 'package')
@@ -646,6 +693,18 @@ export function structuredEstimateRoutes(
           if (line.variantId && !variant)
             invalid('Select an available service variant.');
           const standard = variant || catalog;
+          if (
+            author.role !== 'owner' &&
+            line.photo &&
+            line.photo.jpeg !== catalog.photo?.jpeg
+          )
+            invalid('Use the approved service photo.');
+          if (standard.onRequest && !line.onRequest)
+            invalid(
+              'Set an approved catalogue price before charging for ' +
+                line.name +
+                '.',
+            );
           if (
             line.unit === standard.unit &&
             line.unitPaise === standard.unitPaise
