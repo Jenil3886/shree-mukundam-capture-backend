@@ -503,7 +503,13 @@ export async function captureAcceptance(
 async function read(c: StudioCollections, session: ClientSession) {
   const w = await c.workspaceData.findOne({ _id: 'studio' }, { session });
   const profiles = await c.teamMembers
-    .find({}, { session, projection: { name: 1, phone: 1, type: 1, roles: 1 } })
+    .find(
+      {},
+      {
+        session,
+        projection: { name: 1, phone: 1, type: 1, roles: 1, skills: 1 },
+      },
+    )
     .toArray();
   const jobs = await c.editingJobs
     .find({}, { session, projection: { bookingId: 1, ref: 1, state: 1 } })
@@ -528,6 +534,7 @@ async function read(c: StudioCollections, session: ClientSession) {
       name: profile?.name || m.name,
       phone: profile?.phone || '',
       roles: profile?.roles || [],
+      skills: profile?.skills || [],
       basis:
         op?.type === 'basis'
           ? op.basis

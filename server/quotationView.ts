@@ -45,7 +45,23 @@ const table = (head: string[], rows: string[][]) =>
     .join('') +
   '</tbody></table>';
 
-export function quotationBody(q: IssuedContent, logo?: string) {
+export function quotationBody(q: IssuedContent, logo?: string, portal = false) {
+  const photo = (p: { alt: string; jpeg: string }) =>
+    portal
+      ? '<canvas role="img" aria-label="' +
+        esc(p.alt) +
+        '" data-photo="' +
+        esc(p.jpeg) +
+        '"></canvas>'
+      : '<img alt="' + esc(p.alt) + '" src="' + esc(p.jpeg) + '">';
+  const info = (item: IssuedContent['pricing']['lines'][number]) =>
+    [item.name, item.scope, item.description, item.details, item.duration]
+      .filter(Boolean)
+      .join(' · ');
+  const illustrated = q.pricing.lines.filter(
+    (l) => l.photo && l.treatment !== 'optional',
+  );
+
   const compact =
     q.events.length === 1 &&
     q.outputs.length <= 3 &&
@@ -54,7 +70,7 @@ export function quotationBody(q: IssuedContent, logo?: string) {
   const priceRows = q.pricing.lines
     .filter((item) => item.treatment !== 'optional')
     .map((item) => [
-      [item.name, item.scope].filter(Boolean).join(' · '),
+      info(item),
       item.treatment === 'included'
         ? 'Included'
         : item.quantity + ' × ' + money(item.unitPaise) + ' / ' + item.unit,
@@ -68,12 +84,21 @@ export function quotationBody(q: IssuedContent, logo?: string) {
   const upgrades = q.pricing.lines.filter(
     (item) => item.treatment === 'optional',
   );
-  const contact = [
-    q.studio.phone && ['tel:' + q.studio.phone, q.studio.phone],
-    q.studio.email && ['mailto:' + q.studio.email, q.studio.email],
-    q.studio.whatsapp && ['https://wa.me/' + q.studio.whatsapp, 'WhatsApp'],
-    q.studio.website && [q.studio.website, 'Studio website'],
-  ].filter((item): item is string[] => Array.isArray(item));
+  const contact =
+    q.proposal?.contacts === false
+      ? []
+      : [
+          q.proposal?.instagram && [q.proposal.instagram, 'Instagram'],
+          q.proposal?.youtube && [q.proposal.youtube, 'YouTube'],
+          q.proposal?.maps && [q.proposal.maps, 'Google Maps'],
+          q.studio.phone && ['tel:' + q.studio.phone, q.studio.phone],
+          q.studio.email && ['mailto:' + q.studio.email, q.studio.email],
+          q.studio.whatsapp && [
+            'https://wa.me/' + q.studio.whatsapp,
+            'WhatsApp',
+          ],
+          q.studio.website && [q.studio.website, 'Studio website'],
+        ].filter((item): item is string[] => Array.isArray(item));
   return `<article class="proposal ${compact ? 'compact' : 'detailed'}">
     <header class="masthead">
       <div>${logo ? `<img class="wordmark" alt="${esc(q.studio.name)}" src="${esc(logo)}">` : `<strong class="wordmark-text">${esc(q.studio.name)}</strong>`}</div>
@@ -120,6 +145,7 @@ export function quotationBody(q: IssuedContent, logo?: string) {
         q.outputs.map((output) => [
           output.quantity + ' ' + output.unit + ' · ' + output.name,
           [
+            output.description,
             output.scope,
             ...output.specifications.map(
               ({ label, value }) =>
@@ -147,23 +173,7 @@ export function quotationBody(q: IssuedContent, logo?: string) {
     <section><div class="${priceRows.length <= 10 ? 'keep-price' : ''}"><h2>Pricing & investment</h2>
       ${table(['Service', 'Basis', 'Amount'], priceRows)}
       <p class="total">Total payable <strong>${esc(money(q.pricing.totalPaise))}</strong></p>${q.taxStatement ? '<p class="dates">' + esc(q.taxStatement) + '</p>' : ''}</div>
-      ${
-        upgrades.length
-          ? '<h3 class="upgrade">Optional upgrades</h3><p>These upgrades are outside the payable total. Request a revised quotation to include one.</p>' +
-            table(
-              ['Upgrade', 'Basis', 'Amount'],
-              upgrades.map((item) => [
-                item.name,
-                item.quantity +
-                  ' × ' +
-                  money(item.unitPaise) +
-                  ' / ' +
-                  item.unit,
-                money(item.quotedPaise),
-              ]),
-            )
-          : ''
-      }
+      ${illustrated.map((l) => '<figure>' + photo(l.photo!) + '<figcaption>' + esc(l.name) + '</figcaption></figure>').join('')}
     </section>
     <section><h2>Payment schedule</h2>
       ${table(
@@ -175,6 +185,7 @@ export function quotationBody(q: IssuedContent, logo?: string) {
         ]),
       )}
     </section>
+    ${upgrades.length ? '<section><h2>Optional upgrades</h2><p class="upgrade">Not included in the payable total. Request a revision to add a service.</p>' + upgrades.map((l) => '<div class="offer">' + (l.photo ? photo(l.photo) : '') + '<div><strong>' + esc(l.name) + '</strong><p>' + esc([l.scope, l.description, l.details, l.duration].filter(Boolean).join(' · ')) + '</p></div><b>' + esc(l.onRequest ? 'Price on request' : money(l.quotedPaise)) + '<small>' + esc(l.quantity + ' × ' + (l.onRequest ? '' : money(l.unitPaise) + ' / ') + l.unit) + '</small></b></div>').join('') + '</section>' : ''}
     ${
       q.terms.length
         ? '<section><h2>Terms & conditions</h2>' +
@@ -201,6 +212,8 @@ export function quotationBody(q: IssuedContent, logo?: string) {
           '</section>'
         : ''
     }
+    ${q.proposal?.sections.map((block) => '<section><h2>' + esc(block.heading) + '</h2><p class="long">' + esc(block.text) + '</p></section>').join('') ?? ''}
+    ${q.proposal?.photos.length ? '<section><h2>Selected work</h2><div class="portfolio">' + q.proposal.photos.map(photo).join('') + '</div></section>' : ''}
     <footer><h2>Acceptance</h2><p>Review this revision using the private link provided by the studio. Acceptance records the agreement. The studio will confirm the booking separately.</p>
       <div class="contacts">${contact.map(([href, text]) => `<a href="${esc(href)}">${esc(text)}</a>`).join('')}</div>
     </footer>
@@ -217,14 +230,16 @@ section,footer{margin-top:1.5rem}h2{font-size:1.75rem;margin:0 0 .55rem}h3{font-
 .event{border-top:1px solid var(--rule);padding:.35rem 0;font-size:.9em}.event h3{color:#68491d}.event p{margin:.1em 0}.event ul{margin:.2em 0}.total{display:flex;align-items:baseline;justify-content:space-between;border-bottom:1px solid var(--gold);padding:.55rem;color:#392c1d}.total strong{font-size:1.18em}.long{white-space:pre-line;orphans:2;widows:2}.contacts{display:flex;flex-wrap:wrap;gap:.4rem 1rem;font-size:.85em}footer{padding-top:.7rem;border-top:1px solid var(--gold)}footer p{font-size:.85em}
 @media (max-width:560px){.proposal{margin:.65rem;border-left:0;border-right:0;padding:1rem}.intro{align-items:start;flex-direction:column}.investment{width:100%}.reference{font-size:.75em}.wordmark{width:8rem}table{font-size:.79em}th,td{padding:.38rem .3rem}.masthead{gap:.6rem}}
 .money :is(td,th):last-child{text-align:right;font-variant-numeric:tabular-nums;width:24%}.money td:last-child{font-weight:bold}.scope :is(td,th):first-child{width:26%}.scope :is(td,th):last-child{width:34%}.upgrade{color:#765324;padding:.45em .75em;background:#f7f1e6;border-left:2px solid #94703b}.event{break-inside:avoid;border-left:2px solid #baa276;padding:.42em 1em;margin:.5em 0;background:#fcfaf6;border-top:none}.event h3{margin:0;font-size:1.14em}.event ul{list-style:none;padding:0;color:#594935}.total{background:#faf6ee}.total strong{font-variant-numeric:tabular-nums}.scope tbody tr:nth-child(even){background:#fcfaf6}footer{break-inside:avoid}
+.offer{display:flex;align-items:center;gap:1em;border-top:1px solid var(--rule);padding:.65em 0;break-inside:avoid;font-size:.9em}.offer div{flex:1;min-width:0}.offer b{text-align:right;max-width:35%}.offer small{display:block;font-weight:400;color:var(--muted)}.offer :is(img,canvas),figure img{width:15%;max-height:28mm;object-fit:contain}.portfolio{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.portfolio>*{width:100%;height:55mm;object-fit:contain;break-inside:avoid}.proposal footer{break-inside:avoid}.proposal td,.long{white-space:pre-line}.quote-mark{display:none}
 @page{size:A4;margin:13mm 15mm 15mm;@bottom-left{content:"SHREE CAPTURE";font:8pt Georgia;color:#77644a}@bottom-right{content:"Page " counter(page) " of " counter(pages);font:8pt Arial;color:#77644a}}
 @media print{
+ .quote-mark{display:block;position:fixed;width:58%;top:45%;left:21%;opacity:.055;pointer-events:none;z-index:2}
  :root{background:#fff;color:#201d1a;font-size:10pt;print-color-adjust:exact;-webkit-print-color-adjust:exact}
  .proposal{margin:0;padding:0;border:none;max-width:none;background:#fff}
  .masthead{padding-bottom:.65rem}.wordmark{width:10rem}.intro{margin-top:.2rem;padding:.8rem 0}.intro h1{font-size:29pt}.compact .intro h1{font-size:24pt}
  section,footer{margin-top:.85rem}h2{font-size:17pt;margin-bottom:.35rem}h3{margin:.45rem 0 .15rem}h2,h3,.masthead,.total{break-after:avoid}
  .intro,.investment,.total,.contacts,.keep-price{break-inside:avoid}th,td{padding:.35rem .45rem}tr{break-inside:avoid}p{orphans:2;widows:2}
- .detailed section{margin-top:1.15rem}.detailed td{padding:.5rem}.total{padding-right:.45rem}.compact td{padding-block:.26rem}.compact .event{font-size:.88em}.compact section,.compact footer{margin-top:.65rem}
+ .detailed section{margin-top:1.15rem}.detailed td{padding:.5rem}.total{padding-right:.45rem}.compact td{padding-block:.26rem}.compact .event{font-size:.88em}.compact section,.compact footer{margin-top:.46rem}.compact h2{font-size:15pt;margin-bottom:.2rem}.compact h3{margin-top:.25rem}.compact .intro{padding:.45rem 0}.compact p{margin:.2em 0}
 }`;
 
 export function documentHtml(
@@ -243,6 +258,9 @@ export function documentHtml(
     content.revision +
     '";font:8pt Arial;color:#77644a}}' +
     '</style><body>' +
+    '<img class="quote-mark" alt="" src="' +
+    esc(logo) +
+    '">' +
     quotationBody(content, logo) +
     '</body></html>'
   );
@@ -301,6 +319,10 @@ export const portalScript = `
  const by = id => document.getElementById(id);
  const key = location.hash.slice(1);
  history.replaceState(null, '', '/quotation');
+ // Opening a second private revision in this tab otherwise only updates the fragment.
+ window.addEventListener('hashchange', () => {
+   if (/^#[a-zA-Z0-9_-]{43}$/.test(location.hash)) location.reload();
+ });
  const status = by('status');
  const actionStatus = by('action-status');
  const retryView = by('retry-view');
@@ -340,6 +362,13 @@ export const portalScript = `
      retryView.hidden = true;
      status.textContent = bookingMessages[offer.bookingStatus] ?? messages[offer.state] ?? messages.unavailable;
      by('content').innerHTML = offer.html || '';
+     for(const canvas of by('content').querySelectorAll('canvas[data-photo]')){
+       Promise.resolve().then(()=>{const bytes=Uint8Array.from(atob(canvas.dataset.photo.split(',')[1]),c=>c.charCodeAt(0));
+       return createImageBitmap(new Blob([bytes],{type:'image/jpeg'}))}).then(bitmap=>{
+         canvas.width=bitmap.width;canvas.height=bitmap.height;
+         canvas.getContext('2d').drawImage(bitmap,0,0);bitmap.close();
+       }).catch(()=>canvas.replaceWith(canvas.getAttribute('aria-label')));
+     }
      by('controls').hidden = !offer.download;
      by('portal-nav').hidden = !offer.content;
      by('decision-link').hidden = !offer.download;

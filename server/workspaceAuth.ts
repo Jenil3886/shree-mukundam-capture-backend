@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { thumbnail } from './teamMembers.js';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   Router,
@@ -218,7 +220,7 @@ export function workspaceAuth(
     };
   }
 
-  async function resolveSession(id: string | undefined) {
+  async function resolveSession(id: string | undefined, includePhoto = false) {
     const session =
       id &&
       (await sessions.findOne({
@@ -242,6 +244,7 @@ export function workspaceAuth(
             status: 1,
             emailNormalized: 1,
             name: 1,
+            ...(includePhoto ? { profilePhoto: 1, profile: 1 } : {}),
           },
         },
       ));
@@ -252,7 +255,8 @@ export function workspaceAuth(
   }
 
   const requireSession: RequestHandler = async (req, res, next) => {
-    const resolved = await resolveSession(sessionId(req));
+    const readProfile = req.method === 'GET' && req.path === '/session';
+    const resolved = await resolveSession(sessionId(req), readProfile);
     if (!resolved) {
       res.status(401).json({ message: 'Studio sign-in required.' });
       return;
@@ -264,6 +268,7 @@ export function workspaceAuth(
       accountId: String(account._id),
     };
     res.locals.currentSessionId = session._id;
+    res.locals.accountRevision = session.accountRevision;
     res.locals.ownerSession = {
       authenticated: true,
       ...identity(account),
@@ -271,6 +276,40 @@ export function workspaceAuth(
       permissions: rolePermissions[actor.role],
       expiresAt: session.expiresAt,
     };
+    if (readProfile) {
+      let name = account.name?.trim();
+      if (name?.includes('@')) name = undefined;
+      let photo = account.profilePhoto;
+      // A legacy login label may just repeat the email handle.
+      const handleOnly =
+        name?.toLowerCase() === account.emailNormalized.split('@')[0];
+      let memberId: string | undefined;
+      if (account.memberId) {
+        const roster = await workspaceData.findOne(
+          { _id: 'studio', 'data.settings.team.id': account.memberId },
+          { projection: { 'data.settings.team': 1 } },
+        );
+        const member = roster?.data.settings.team.find(
+          (m) => m.id === account.memberId,
+        );
+        if (member) {
+          memberId = member.id;
+          const linked = await collections.teamMembers.findOne(
+            { _id: member.id },
+            { projection: { name: 1, photo: 1 } },
+          );
+          if (!name || (!account.profile && handleOnly))
+            name = linked?.name || member.name || name;
+          photo ??= linked?.photo;
+        }
+      }
+      Object.assign(res.locals.ownerSession, {
+        name,
+        photo,
+        memberId,
+        profile: account.profile,
+      });
+    }
     next();
   };
 
@@ -507,6 +546,71 @@ export function workspaceAuth(
   }
 
   router.use(sessionRoutes(false));
+  router.post('/profile', requireSession, async (req, res) => {
+    const label = z
+      .string()
+      .trim()
+      .max(100)
+      .regex(/^[^@\p{Cc}\p{Cf}]*$/u);
+    const input = z
+      .strictObject({
+        name: label.min(1),
+        firstName: label.min(1),
+        lastName: label.optional(),
+        designation: z
+          .string()
+          .trim()
+          .max(100)
+          .regex(/^[^\p{Cc}\p{Cf}]*$/u)
+          .optional(),
+        mobile: z
+          .string()
+          .trim()
+          .max(32)
+          .transform((value) => value.replace(/[ ()-]/g, ''))
+          .pipe(z.union([z.literal(''), z.string().regex(/^\+[1-9]\d{7,14}$/)]))
+          .optional(),
+        about: z.string().trim().max(300).optional(),
+        photo: z.string().max(400000).optional(),
+      })
+      .safeParse(req.body);
+    if (!input.success) {
+      res
+        .status(422)
+        .json({ message: 'Check your profile details and try again.' });
+      return;
+    }
+    const { name, photo, ...profile } = input.data;
+    const changes: Pick<WorkspaceAccount, 'name' | 'profile' | 'profilePhoto'> =
+      { name, profile };
+    if (photo !== undefined) {
+      try {
+        changes.profilePhoto = await thumbnail(photo);
+      } catch {
+        res
+          .status(422)
+          .json({ message: 'Choose a valid JPEG, PNG or WebP photo.' });
+        return;
+      }
+    }
+    const id = res.locals.workspaceActor.accountId;
+    const result = await accounts.updateOne(
+      {
+        _id: id,
+        revision: res.locals.accountRevision,
+        status: { $ne: 'suspended' },
+      },
+      { $set: changes },
+    );
+    if (!result.matchedCount) {
+      res.status(409).json({
+        message: 'Account changed. Check your session and try again.',
+      });
+      return;
+    }
+    await audit('profile.update', id, 'success', id);
+    res.json({ name });
+  });
 
   router.use(requireWorkspace);
   router.use(

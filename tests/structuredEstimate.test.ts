@@ -64,6 +64,40 @@ const basic = (): Estimate => ({
   ],
   clauses: [],
 });
+test('proposal rejects chargeable request-only upgrades and invalid selected functions', () => {
+  const draft = basic();
+  draft.lines.push({
+    id: uid(),
+    name: 'Booth',
+    state: 'optional',
+    quantity: 1,
+    unit: 'item',
+    unitPaise: 0,
+    onRequest: true,
+  });
+  assert.equal(validateScope(draft).totalPaise, draft.basePaise);
+  draft.lines[0].state = 'extra';
+  assert.throws(() => validateScope(draft), /Request-only/);
+  draft.lines[0].state = 'optional';
+  draft.lines[0].unitPaise = 1;
+  assert.throws(() => validateScope(draft), /Request-only/);
+  draft.lines = [];
+  draft.deliverables.push({
+    id: uid(),
+    name: 'Custom output',
+    quantity: 1,
+    unit: 'item',
+    specifications: {},
+    dependencies: '',
+    notes: '',
+    deliveryMethod: '',
+    coverageMode: 'selected',
+    eventIds: [uid()],
+  });
+  assert.throws(() => validateScope(draft));
+  draft.deliverables[0].eventIds = [draft.events[0].id];
+  validateScope(draft);
+});
 const payment = [
   { name: 'Booking advance', anchor: 'booking', value: 5000 },
   { name: 'First event day', anchor: 'event-start', value: 3000 },
@@ -805,7 +839,7 @@ test(
       270050,
     );
 
-    await page.goto(f.origin + '/settings');
+    await page.goto(f.origin + '/settings/packages');
     await page.getByText('Estimation Catalogue', { exact: true }).click();
     await page
       .getByLabel('Catalogue name', { exact: true })
@@ -892,6 +926,58 @@ test(
         text: 'Synthetic event coordination clause.',
       },
     ];
+    Object.assign(packageDraft.deliverables[2], {
+      coverageMode: 'selected',
+      eventIds: [packageDraft.events[1].id],
+    });
+    for (const value of [
+      {
+        kind: 'proposal',
+        name: 'Example proposal',
+        preset: 'Studio default',
+        proposal: {
+          sections: [
+            { heading: 'About', text: 'Example introduction', enabled: true },
+          ],
+          optionalServices: true,
+          contacts: true,
+          portfolio: false,
+          photos: [],
+        },
+      },
+      {
+        kind: 'service',
+        name: 'Test booth',
+        includeByDefault: true,
+        clientDescription: 'Optional only',
+        unit: 'event',
+        unitPaise: 0,
+        variants: [
+          {
+            id: uid(),
+            name: 'Basic',
+            unit: 'event',
+            unitPaise: 750000,
+            specifications: 'Print',
+          },
+          {
+            id: uid(),
+            name: 'Premium',
+            unit: 'event',
+            unitPaise: 0,
+            onRequest: true,
+            specifications: 'Video',
+          },
+        ],
+      },
+    ]) {
+      const result = await f.call('structured-estimates/catalog', {
+        requestId: uid(),
+        revision: 0,
+        value: { ...meta, ...value },
+      });
+      assert.equal(result.status, 200, await result.clone().text());
+    }
     const packageScope = reusableScope(packageDraft);
     const templateResponse = await f.call('structured-estimates/catalog', {
       requestId: uid(),
@@ -908,16 +994,17 @@ test(
       200,
       await templateResponse.clone().text(),
     );
-    const template = await templateResponse.json();
+    await templateResponse.json();
     await page.goto(f.origin + '/estimates/structured/new');
     await page.getByLabel('Client name', { exact: true }).fill(client.name);
     await page
       .getByLabel('Estimate title', { exact: true })
       .fill('Synthetic three-day wedding');
     await page.getByText('Package selection', { exact: true }).click();
+    await page.getByLabel('Preview package defaults', { exact: true }).click();
     await page
-      .getByLabel('Preview package defaults', { exact: true })
-      .selectOption(template.id);
+      .getByRole('option', { name: /Fixture three-day wedding/ })
+      .click();
     await page
       .getByText('Applying this package replaces', { exact: false })
       .waitFor();
@@ -937,6 +1024,23 @@ test(
       wedding.estimate.events.map((item) => item.requirements[0].quantity),
       [1, 2, 3],
     );
+    assert.equal(
+      wedding.estimate.proposal?.sections[0].text,
+      'Example introduction',
+    );
+    assert.deepEqual(wedding.estimate.deliverables[2].eventIds, [
+      wedding.estimate.events[1].id,
+    ]);
+    const options = wedding.estimate.lines.filter((l) =>
+      l.name.startsWith('Test booth'),
+    );
+    assert.equal(options.length, 2);
+    assert.ok(
+      options.every(
+        (l) => l.state === 'optional' && l.description === 'Optional only',
+      ),
+    );
+    assert.equal(options[1].onRequest, true);
     assert.equal(wedding.totals.totalPaise, 21350000);
     assert.deepEqual(
       wedding.totals.amounts.map((item) => item.amountPaise),

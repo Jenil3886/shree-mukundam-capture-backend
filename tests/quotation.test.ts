@@ -434,7 +434,10 @@ test(
   },
   async (t) => {
     const f = await local(t);
-    const id = await f.save(portrait());
+    const portraitScope = portrait();
+    portraitScope.deliverables[0].description =
+      'A curated selection of individually edited portraits in natural colour.';
+    const id = await f.save(portraitScope);
     await f.staff('issue', quotationInput(id), 422);
     await f.staff('settings', { revision: 0, value: config }, 403, 'manager');
     await f.staff('settings', { revision: 0, value: config });
@@ -592,8 +595,29 @@ test(
       label: 'Traditional Photographer',
       quantity: 1,
     });
+    engagement.events[0].start = '';
+    engagement.events[0].end = '';
+    engagement.deliverables[0].description =
+      'A collection of the ring exchange, candid moments and family portraits.';
+    engagement.proposal = {
+      contacts: true,
+      portfolio: false,
+      photos: [],
+      optionalServices: true,
+      sections: [
+        {
+          heading: 'Thank you',
+          text: 'Thank you for inviting us to photograph your engagement. Let us know if there is a family grouping you would especially like us to capture.',
+          enabled: true,
+        },
+      ],
+    };
     const engagementId = await f.save(engagement);
-    await f.staff('issue', quotationInput(engagementId));
+    await f.staff('issue', {
+      ...quotationInput(engagementId),
+      disclosure: 'The ceremony time is pending confirmation.',
+      exceptionReason: 'Timing pending in this sample.',
+    });
     await f.waitArtifact(engagementId + ':1');
     if (output)
       await writeFile(
@@ -605,6 +629,60 @@ test(
         ),
       );
     const weddingScope = wedding();
+    weddingScope.clauses.push({
+      id: uid(),
+      topic: 'Custom',
+      text: [
+        'Schedule and access. Please send the studio a single itinerary with the addresses, access arrangements and contact person for each function. If the ceremony moves, let the team know before the crew leaves for the venue. We will review the revised route and flag any overlaps in the schedule.',
+        'Family photographs. A short list of names helps us bring the right people together. Please nominate someone who knows both families to help with the group photographs. Let us know about any quiet moments or ceremonies that should remain private.',
+        'Venue permissions. Tell us about any restrictions on lighting, cameras, sound recording or movement near the ceremony. We will plan coverage around the permitted positions. If the venue requires a written permission, please share the confirmation with the studio before the event.',
+        'Film and album review. When reviewing the film, include a time code for each comment. For album feedback, identify the spread and image number. Please confirm the spelling of names and the order of the functions before approving a design for print.',
+        'Delivery contact. Please confirm the address for private gallery access and let us know who will collect the albums. If someone else is collecting on your behalf, send us their details before collection so the handover can be recorded.',
+      ].join('\n\n'),
+    });
+    weddingScope.proposal = {
+      contacts: true,
+      optionalServices: true,
+      portfolio: false,
+      photos: [],
+      sections: [
+        {
+          heading: 'Delivery guidelines',
+          text: 'Your private gallery will bring together the photographs from the listed functions. Please send us one consolidated album selection so that we can prepare your layout.',
+          enabled: true,
+        },
+        {
+          heading: 'About Shree Capture',
+          text: 'We’re three brothers who photograph and film families together. While one of us follows the ceremony, another looks for the quieter moments in the room. Back in the studio, we bring those views together so you can remember both the day and the people who shared it.',
+          enabled: true,
+        },
+        {
+          heading: 'Thank you',
+          text: 'Thank you for considering our family to document yours. We’d love to hear which moments matter most to you.',
+          enabled: true,
+        },
+        { heading: 'Hidden', text: 'OMITTED-MARKER', enabled: false },
+      ],
+    };
+    Object.assign(weddingScope.deliverables[2], {
+      description:
+        'A short film weaving together the preparations and celebrations, with ambient sound and music.',
+      coverageMode: 'selected',
+      eventIds: weddingScope.events.slice(0, 2).map((e) => e.id),
+      editingStyle: 'Documentary',
+      aspectRatio: '16:9',
+    });
+    weddingScope.deliverables[1].coverageMode = 'all';
+    weddingScope.deliverables[3].aspectRatio = '9:16';
+    weddingScope.lines.push({
+      ...weddingScope.lines[1],
+      id: uid(),
+      name: 'Photo booth · Print edition',
+      details: 'Includes a staffed print station',
+      duration: 'Two hours',
+      unitPaise: 0,
+      onRequest: true,
+    });
     const weddingId = await f.save(weddingScope);
     await f.staff('issue', quotationInput(weddingId));
     await f.waitArtifact(weddingId + ':1');
@@ -614,6 +692,18 @@ test(
     const firstLink = await f.share(weddingId);
     const firstView = await f.publicCall('view', firstLink.token);
     assert.equal(firstView.content.pricing.totalPaise, 21350000);
+    assert.match(firstView.html, /Price on request/);
+    assert.match(firstView.html, /Documentary/);
+    assert.doesNotMatch(
+      JSON.stringify(firstView),
+      /OMITTED-MARKER|PRIVATE-STAFF-OUTPUT-MARKER/,
+    );
+    assert.ok(
+      firstView.content.outputs[2].scope.includes(weddingScope.events[1].name),
+    );
+    assert.ok(
+      !firstView.content.outputs[2].scope.includes(weddingScope.events[2].name),
+    );
     assert.deepEqual(
       firstView.content.milestones.map(
         (item: { amountPaise: number }) => item.amountPaise,
@@ -648,12 +738,25 @@ test(
       ).message,
       revisionRequest.message,
     );
+    const jpeg = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 20;
+      return canvas.toDataURL('image/jpeg');
+    });
     await f.save(
       {
         ...weddingScope,
+        proposal: {
+          ...weddingScope.proposal!,
+          portfolio: true,
+          photos: [{ jpeg, alt: 'Synthetic asset test' }],
+        },
         change: 'Add booth to revised scope',
         lines: weddingScope.lines.map((item) =>
-          item.state === 'optional' ? { ...item, state: 'extra' } : item,
+          item.state === 'optional' && !item.onRequest
+            ? { ...item, state: 'extra' }
+            : item,
         ),
       },
       weddingId,
@@ -666,6 +769,17 @@ test(
     );
     await f.staff('issue', quotationInput(weddingId, 2));
     await f.waitArtifact(weddingId + ':2');
+    const revisedLink = await f.share(weddingId, 2);
+    await page.goto(revisedLink.url);
+    await page
+      .locator('canvas[width="32"][height="20"]')
+      .waitFor({ timeout: 5000 });
+    assert.equal(
+      (await f.publicCall('view', revisedLink.token)).content.proposal.photos[0]
+        .jpeg,
+      jpeg,
+    );
+    assert.equal(firstView.content.proposal.photos.length, 0);
     assert.equal(
       (await f.publicCall('view', firstLink.token)).state,
       'superseded',
@@ -1366,7 +1480,7 @@ async function captureOperations(
         fullPage: true,
       });
   }
-  await page.goto(f.origin + '/settings');
+  await page.goto(f.origin + '/settings/packages');
   await page.getByText('Equipment', { exact: true }).first().click();
   await page.getByText('Equipment inventory', { exact: true }).waitFor();
   await page.getByText(/Drone · 4K · SC-1/).waitFor();

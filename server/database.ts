@@ -16,6 +16,15 @@ export interface WorkspaceAccount {
   emailNormalized: string;
   role: 'owner' | 'manager' | 'editor' | 'portfolio-editor';
   memberId?: string;
+  // Empty string explicitly suppresses an inherited team portrait.
+  profilePhoto?: string;
+  profile?: {
+    firstName: string;
+    lastName?: string;
+    mobile?: string;
+    designation?: string;
+    about?: string;
+  };
   name?: string;
   status?: 'active' | 'suspended';
   passwordHash: string;
@@ -86,6 +95,10 @@ export function studioCollections(db: Db) {
     teamLedger: db.collection<import('./teamPay.js').TeamEntry>('teamLedger'),
     workAssignments:
       db.collection<import('./assignments.js').Assignment>('workAssignments'),
+    memberCatalogue:
+      db.collection<import('./memberCatalogue.js').CatalogueRecord>(
+        'memberCatalogue',
+      ),
     teamMembers:
       db.collection<import('./teamMembers.js').Profile>('teamMembers'),
     workspaceData: db.collection<WorkspaceDocument>('workspaceData'),

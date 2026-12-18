@@ -894,7 +894,14 @@ export async function bookingOperations(
                 o.deliveryMethod,
                 o.dependencies,
                 q.outputs[i].deadline,
-              ].join(' · '),
+                o.description,
+                q.outputs[i].scope,
+                o.editingStyle,
+                o.aspectRatio,
+                o.specifications.resolution,
+              ]
+                .filter(Boolean)
+                .join(' · '),
               files: [],
               batches: [],
               workflow: {

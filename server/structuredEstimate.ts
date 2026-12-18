@@ -74,7 +74,48 @@ const specs = z.strictObject({
   pages: qty.optional(),
   copies: qty.optional(),
 });
+// Only bounded, self-contained thumbnails can enter an issued revision.
+const photo = z.strictObject({
+  alt: name,
+  jpeg: z
+    .string()
+    .max(60000)
+    .regex(/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+={0,2}$/),
+});
+const link = z
+  .url({ protocol: /^https$/ })
+  .max(400)
+  .optional();
+const proposal = z.strictObject({
+  sections: z
+    .array(
+      z.strictObject({
+        heading: name,
+        text: notes,
+        enabled: z.boolean(),
+      }),
+    )
+    .max(20),
+  photos: z.array(photo).max(4),
+  portfolio: z.boolean(),
+  optionalServices: z.boolean(),
+  contacts: z.boolean(),
+  instagram: link,
+  youtube: link,
+  maps: link,
+});
+const presentation = {
+  description: notes.optional(),
+  duration: short.optional(),
+  details: notes.optional(),
+  onRequest: z.boolean().optional(),
+  photo: photo.optional(),
+};
 const outputFields = z.strictObject({
+  category: short.optional(),
+  description: notes.optional(),
+  editingStyle: short.optional(),
+  aspectRatio: short.optional(),
   unit: name,
   quantity: qty,
   specifications: specs,
@@ -87,10 +128,13 @@ const outputFields = z.strictObject({
 });
 const output = row.extend({
   ...outputFields.shape,
+  coverageMode: z.enum(['all', 'combined', 'selected']).optional(),
+  eventIds: z.array(id).max(30).optional(),
   eventId: id.optional(),
   master: ref.optional(),
 });
 const line = row.extend({
+  ...presentation,
   state: z.enum(['included', 'extra', 'optional']),
   quantity: qty,
   unit,
@@ -137,6 +181,7 @@ const tax = z.strictObject({
   note: short,
 });
 export const scopeSchema = z.strictObject({
+  proposal: proposal.optional(),
   events: z.array(event).max(30),
   deliverables: z.array(output).max(60),
   basePaise: paise,
@@ -186,10 +231,33 @@ const catalogBase = z.strictObject({
   description: notes,
   archived: z.boolean(),
 });
-const variant = row.extend({ unit, unitPaise: paise, specifications: notes });
+const variant = row.extend({
+  duration: short.optional(),
+  onRequest: z.boolean().optional(),
+  unit,
+  unitPaise: paise,
+  specifications: notes,
+});
 export const catalogSchema = z.discriminatedUnion('kind', [
   catalogBase.extend({
+    kind: z.literal('proposal'),
+    proposal,
+    preset: z.enum([
+      'Studio default',
+      'Wedding',
+      'Pre-Wedding',
+      'Engagement',
+      'Portrait',
+      'Custom',
+    ]),
+  }),
+  catalogBase.extend({
+    ...presentation,
+    description: notes,
+    clientDescription: notes.optional(),
     kind: z.literal('service'),
+    includeByDefault: z.boolean().optional(),
+    displayOrder: z.int().min(0).max(9999).optional(),
     unit,
     unitPaise: paise,
     variants: z.array(variant).max(30),
@@ -408,6 +476,8 @@ export function validateScope(scope: Scope) {
       invalid('Choose an event in this estimate.');
   }
   for (const item of scope.lines) {
+    if (item.onRequest && (item.state !== 'optional' || item.unitPaise !== 0))
+      invalid('Request-only services must be optional and unpriced.');
     if (
       item.requirementId &&
       (!requirements.has(item.requirementId) ||
@@ -418,6 +488,17 @@ export function validateScope(scope: Scope) {
       invalid('A variant requires a service reference.');
   }
   for (const item of scope.deliverables) {
+    if (item.coverageMode && item.eventId)
+      invalid('Use one coverage selection.');
+    if (item.coverageMode === 'selected') {
+      if (
+        !item.eventIds?.length ||
+        item.eventIds.some((key) => !eventIds.has(key))
+      )
+        invalid('Choose booked functions for ' + item.name + '.');
+      unique(item.eventIds!, 'selected functions');
+    } else if (item.eventIds?.length)
+      invalid('Check the deliverable coverage.');
     if (item.deadline) {
       if (item.deadline.anchor === 'delivery')
         invalid('Deliverable deadlines cannot depend on final delivery.');
