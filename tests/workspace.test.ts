@@ -19,6 +19,13 @@ import {
 } from '../server/workspaceModel.js';
 
 const owner: Actor = { role: 'owner' };
+const balance = [{ id: 'advance', name: 'On booking', paymentTrigger: 'booking', mode: 'remaining', value: 0 }] as const;
+const split = [
+  { id: 'advance', name: 'Booking Advance', paymentTrigger: 'booking', mode: 'fixed', value: 1000000 },
+  { id: 'event', name: 'Event Instalment', paymentTrigger: 'event-start', mode: 'fixed', value: 4000000 },
+  { id: 'delivery', name: 'Album Delivery Instalment', paymentTrigger: 'delivery', mode: 'remaining', value: 0 },
+] as const;
+
 function bookingFixture() {
   let data = blankWorkspace();
   const client = {
@@ -46,6 +53,7 @@ function bookingFixture() {
     version: {
       events: [event],
       deliverables: ['Album'],
+      paymentTerms: [...split],
       price: 65000,
       extras: 0,
       discount: 0,
@@ -60,6 +68,7 @@ function bookingFixture() {
     version: {
       events: [event],
       deliverables: ['Album'],
+      paymentTerms: [...split],
       price: 80000,
       extras: 0,
       discount: 0,
@@ -67,22 +76,41 @@ function bookingFixture() {
       change: 'Updated coverage',
     },
   });
-  const booking = command({ type: 'quote.accept', id: quote, version: 2 }).id!;
+  command({ type: 'quote.issue', id: quote, version: 2 });
+  const booking = command({
+    type: 'quote.accept',
+    clientAccepted: true,
+    id: quote,
+    version: 2,
+  }).id!;
   return { command, data: () => data, booking, quote, event };
 }
 
 test('accepting one revision is stable and issued snapshots are immutable', () => {
   const f = bookingFixture();
   assert.equal(
-    f.command({ type: 'quote.accept', id: f.quote, version: 2 }).id,
+    f.command({
+      type: 'quote.accept',
+      clientAccepted: true,
+      id: f.quote,
+      version: 2,
+    }).id,
     f.booking,
   );
   assert.throws(
-    () => f.command({ type: 'quote.accept', id: f.quote, version: 1 }),
+    () =>
+      f.command({
+        type: 'quote.accept',
+        clientAccepted: true,
+        id: f.quote,
+        version: 1,
+      }),
     /different version/,
   );
   const book = f.data().bookings[0];
-  const original = structuredClone(f.data().documents[0]);
+  const original = structuredClone(
+    f.data().documents.find((doc) => doc.id === book.orderId)!,
+  );
   assert.equal(original.deliverables.includes('Album'), true);
   assert.equal(original.rows.at(-1)?.label, 'Album Delivery Instalment');
   assert.equal(original.terms, 'Terms');
@@ -101,7 +129,10 @@ test('accepting one revision is stable and issued snapshots are immutable', () =
   });
   assert.equal(f.data().bookings.length, 1);
   assert.equal(f.data().bookings[0].total, 80000);
-  assert.deepEqual(f.data().documents[0], original);
+  assert.deepEqual(
+    f.data().documents.find((doc) => doc.id === book.orderId),
+    original,
+  );
 });
 
 test('estimate versions issue distinct revision snapshots under the same number', () => {
@@ -119,60 +150,84 @@ test('estimate versions issue distinct revision snapshots under the same number'
   const original = f.data().documents.find((doc) => doc.id === first)!;
   const revision = f.data().documents.find((doc) => doc.id === second)!;
   assert.notEqual(first, second);
-  assert.equal(original.number, 'EST-001');
-  assert.equal(revision.number, 'EST-001');
+  assert.equal(original.number, 'EST-000001');
+  assert.equal(revision.number, 'EST-000001');
   assert.equal(original.total, 65000);
   assert.equal(revision.total, 80000);
   assert.match(original.note, /^Version 1/);
   assert.match(revision.note, /^Version 2/);
 });
 
-test('non-album orders use neutral milestones and reject inconsistent labels', () => {
+test('acceptance copies the precise issued schedule and rejects legacy omissions and overrides', () => {
   let data = blankWorkspace();
-  const client = { name: 'Test client', phone: '', couple: '', address: '' };
-  const apply = (command: WorkspaceCommand) => {
-    const result = applyCommand(data, command, owner);
+  const client = { name: 'Fixture client', phone: '', couple: '', address: '' };
+  const apply = (command: unknown) => {
+    const result = applyCommand(data, commandSchema.parse(command), owner);
     data = result.data;
     return result.result.id!;
   };
-  const quote = apply({
-    type: 'quote.save',
-    client,
-    version: {
-      events: [
-        {
-          name: 'Portrait',
-          date: '2026-12-14',
-          start: '09:00',
-          end: '10:00',
-          venue: '',
-          coverage: ['Photography'],
-        },
-      ],
-      deliverables: ['Edited gallery'],
-      price: 80000,
-      extras: 0,
-      discount: 0,
-      terms: 'Terms',
-      change: '',
-    },
-  });
+  const version = {
+    events: [{ name: 'Portrait', date: '2026-12-14', venue: '', coverage: ['Photography'] }],
+    deliverables: ['Edited gallery'],
+    price: 10000.01,
+    extras: 37.19,
+    discount: 37.19,
+    terms: 'Agreed terms',
+    change: '',
+  };
+  const quote = apply({ type: 'quote.save', client, version });
   assert.throws(
-    () =>
-      apply({
-        type: 'quote.accept',
-        id: quote,
-        version: 1,
-        milestoneLabels: [
-          'Booking Advance',
-          'Event Instalment',
-          'Album Delivery Instalment',
-        ],
-      }),
-    /inconsistent because this accepted package has no album/,
+    () => apply({ type: 'quote.issue', id: quote, version: 1 }),
+    /Add payment milestones/,
   );
-  apply({ type: 'quote.accept', id: quote, version: 1 });
-  assert.equal(data.bookings[0].milestones.at(-1)?.label, 'Final Instalment');
+
+  const revised = {
+    ...version,
+    change: 'Added agreed milestones',
+    paymentTerms: [
+      { id: uid(), name: 'Reservation deposit', paymentTrigger: 'booking', mode: 'percentage', value: 3333 },
+      { id: uid(), name: 'On image handover', paymentTrigger: 'delivery', mode: 'remaining', value: 0 },
+    ],
+  };
+  apply({ type: 'quote.save', id: quote, client, version: revised });
+  apply({ type: 'quote.issue', id: quote, version: 2 });
+  const issued = structuredClone(data.documents[0]);
+  assert.deepEqual(issued.paymentSchedule, [
+    { id: revised.paymentTerms[0].id, label: 'Reservation deposit', paymentTrigger: 'booking', amount: 3333, percentage: 33.33 },
+    { id: revised.paymentTerms[1].id, label: 'On image handover', paymentTrigger: 'delivery', amount: 6667.01 },
+  ]);
+
+  const accept = { type: 'quote.accept', clientAccepted: true, id: quote, version: 2 };
+  assert.throws(() => apply({ ...accept, milestoneLabels: ['Override', 'Override', 'Override'] }), /Unrecognized key/);
+  assert.throws(() => apply({ ...accept, paymentSchedule: [] }), /Unrecognized key/);
+  data.documents[0].paymentSchedule = undefined;
+  assert.throws(() => apply(accept), /new revision/);
+  assert.equal(data.bookings.length, 0);
+
+  data.documents[0] = issued;
+  apply({
+    type: 'quote.save',
+    id: quote,
+    client,
+    version: { ...version, price: 20000, change: 'New draft', paymentTerms: [...balance] },
+  });
+  const bookingId = apply(accept);
+  assert.equal(apply(accept), bookingId);
+  assert.equal(data.bookings.length, 1);
+  assert.equal(data.bookings[0].total, 10000.01);
+  assert.deepEqual(data.bookings[0].milestones, issued.paymentSchedule);
+  assert.deepEqual(data.documents[0], issued);
+  const order = data.documents.find((doc) => doc.id === data.bookings[0].orderId)!;
+  assert.deepEqual(order.rows.map((row) => [row.label, row.agreed, row.value]), [
+    ['Reservation deposit', 3333, 0],
+    ['On image handover', 6667.01, 0],
+  ]);
+  assert.equal(data.payments.length, 0);
+  apply({
+    type: 'payment.record', bookingId, milestoneId: revised.paymentTerms[0].id,
+    amount: 100, date: '2026-12-14', mode: 'Cash', kind: 'Payment', note: '',
+  });
+  assert.equal(data.payments.length, 1);
 });
 
 test('final bill rows link payment date and method to each receipt snapshot', () => {
@@ -237,10 +292,10 @@ test('final bill rows link payment date and method to each receipt snapshot', ()
       row.value,
     ]),
     [
-      ['RCP-001', '2026-12-14', 'UPI', 10000],
-      ['RCP-002', '2026-12-15', 'Bank Transfer', 15000],
-      ['RCP-003', '2026-12-16', 'Cash', 25000],
-      ['RCP-004', '2026-12-17', 'UPI', 30000],
+      ['RCP-000001', '2026-12-14', 'UPI', 10000],
+      ['RCP-000002', '2026-12-15', 'Bank Transfer', 15000],
+      ['RCP-000003', '2026-12-16', 'Cash', 25000],
+      ['RCP-000004', '2026-12-17', 'UPI', 30000],
     ],
   );
 });
@@ -398,13 +453,20 @@ test('fractional rupees reconcile at the milestone limit', () => {
       ],
       deliverables: [],
       price: 0.3,
+      paymentTerms: [...balance],
       extras: 0,
       discount: 0,
       terms: '',
       change: '',
     },
   });
-  const bookingId = apply({ type: 'quote.accept', id: quote, version: 1 });
+  apply({ type: 'quote.issue', id: quote, version: 1 });
+  const bookingId = apply({
+    type: 'quote.accept',
+    clientAccepted: true,
+    id: quote,
+    version: 1,
+  });
   for (const amount of [0.1, 0.2])
     apply({
       type: 'payment.record',
@@ -443,14 +505,14 @@ test('draft schedules can be incomplete, and overnight revisions keep their esti
     events: [{ ...event, coverage: [...event.coverage] }],
     deliverables: [],
     price: 109000,
+    paymentTerms: [...balance],
     extras: 0,
     discount: 0,
     terms: '',
     change: '',
   };
   const { id } = save({ type: 'quote.save', client, version });
-  const number = data.quotes[0].number;
-  assert.equal(number, 'EST-001');
+  assert.equal(data.quotes[0].number, undefined);
   assert.throws(
     () =>
       save({
@@ -489,15 +551,15 @@ test('draft schedules can be incomplete, and overnight revisions keep their esti
     version: { ...amended, events: [overnight] },
   });
   const other = save({ type: 'quote.save', client, version });
-  assert.equal(data.quotes[1].number, 'EST-002');
+  assert.equal(data.quotes[1].number, undefined);
   save({ type: 'quote.issue', id: other.id!, version: 1 });
   save({ type: 'quote.issue', id: id!, version: 2 });
   assert.deepEqual(
     data.documents.map((doc) => doc.number),
-    ['EST-002', 'EST-001'],
+    ['EST-000001', 'EST-000002'],
   );
-  save({ type: 'quote.accept', id: id!, version: 2 });
-  assert.equal(data.quotes[0].number, number);
+  save({ type: 'quote.accept', clientAccepted: true, id: id!, version: 2 });
+  assert.equal(data.quotes[0].number, 'EST-000002');
   assert.equal(data.bookings[0].events[0].endDate, overnight.endDate);
   assert.equal(data.documents.at(-1)?.events[0].endDate, overnight.endDate);
 });
@@ -519,6 +581,7 @@ test('a date-only estimate can be accepted and scheduled later', () => {
         events: [dateOnly],
         deliverables: [],
         price: 10000,
+        paymentTerms: [...balance],
         extras: 0,
         discount: 0,
         terms: '',
@@ -527,10 +590,16 @@ test('a date-only estimate can be accepted and scheduled later', () => {
     }),
     owner,
   );
-  const accepted = applyCommand(
+  const issued = applyCommand(
     result.data,
+    { type: 'quote.issue', id: result.result.id!, version: 1 },
+    owner,
+  ).data;
+  const accepted = applyCommand(
+    issued,
     {
       type: 'quote.accept',
+      clientAccepted: true,
       id: result.result.id!,
       version: 1,
     },
@@ -577,6 +646,7 @@ test('new quotations ignore stale durations without validating or storing them',
         { id: uid(), kind: 'Edited Photos', photoCount: '100' },
       ],
       price: 75000,
+      paymentTerms: [...balance],
       extras: 0,
       discount: 0,
       terms: '',
@@ -665,6 +735,7 @@ test('structured selections survive revisions and produce one delivery item per 
             index === 0 ? { ...item, quantity } : item,
           ),
           price: 80000,
+          paymentTerms: [...balance],
           extras: 0,
           discount: 0,
           terms: 'Accepted terms',
@@ -700,7 +771,17 @@ test('structured selections survive revisions and produce one delivery item per 
     '4 Reels · 30–60 seconds each',
   );
   assert.equal(data.quotes[0].versions[1].deliverables[0], '6 Reels');
-  const accept = { type: 'quote.accept' as const, id, version: 2 };
+  data = applyCommand(
+    data,
+    { type: 'quote.issue', id, version: 2 },
+    owner,
+  ).data;
+  const accept = {
+    type: 'quote.accept' as const,
+    clientAccepted: true as const,
+    id,
+    version: 2,
+  };
   data = applyCommand(data, accept, owner).data;
   data = applyCommand(data, accept, owner).data;
   assert.equal(data.bookings.length, 1);

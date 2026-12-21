@@ -57,6 +57,7 @@ export interface WorkspaceAccessLink {
 export interface WorkspaceAuditEvent {
   category?: 'business' | 'security';
   operationId?: string;
+  documentNumber?: string;
   projectId?: string;
   outputId?: string;
   crew?: {
@@ -102,6 +103,7 @@ export function studioCollections(db: Db) {
     teamMembers:
       db.collection<import('./teamMembers.js').Profile>('teamMembers'),
     workspaceData: db.collection<WorkspaceDocument>('workspaceData'),
+    documentNumbers: db.collection<import('./documentNumbers.js').IssuedNumber>('documentNumbers'),
     users: db.collection<WorkspaceAccount>('users'),
     workspaceSessions: db.collection<WorkspaceSession>('workspaceSessions'),
     workspaceAccessLinks: db.collection<WorkspaceAccessLink>(

@@ -1,3 +1,4 @@
+import { sampleDefaults } from './estimateDefaultsFixture.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -462,20 +463,29 @@ test(
       409,
     );
     const legacy = await f.send(draft);
+    await f.send({ type: 'quote.issue', id: legacy, version: 1 }, 'owner', 422);
+    await sampleDefaults(f.c);
     const legacyDoc = await f.send({
       type: 'quote.issue',
       id: legacy,
       version: 1,
     });
     assert.ok(legacyDoc);
-    assert.ok(await f.send({ type: 'quote.accept', id: legacy, version: 1 }));
+    assert.ok(
+      await f.send({
+        type: 'quote.accept',
+        clientAccepted: true,
+        id: legacy,
+        version: 1,
+      }),
+    );
     await f.send(
       { type: 'quote.issue', id: saved.id, version: 1 },
       'owner',
       422,
     );
     await f.send(
-      { type: 'quote.accept', id: saved.id, version: 1 },
+      { type: 'quote.accept', clientAccepted: true, id: saved.id, version: 1 },
       'owner',
       422,
     );
@@ -506,7 +516,8 @@ test(
       (quote) => quote.id === saved.id,
     )!;
     assert.deepEqual(compact.versions, []);
-    assert.equal(compact.number, first.number);
+    assert.equal(compact.number, undefined);
+    assert.equal(first.number, '');
     const costPath = 'costs/' + saved.id + '/1';
     const cost = {
       requestId: uid(),
@@ -1024,23 +1035,14 @@ test(
       wedding.estimate.events.map((item) => item.requirements[0].quantity),
       [1, 2, 3],
     );
-    assert.equal(
-      wedding.estimate.proposal?.sections[0].text,
-      'Example introduction',
-    );
+    assert.equal(wedding.estimate.proposal, undefined);
     assert.deepEqual(wedding.estimate.deliverables[2].eventIds, [
       wedding.estimate.events[1].id,
     ]);
     const options = wedding.estimate.lines.filter((l) =>
       l.name.startsWith('Test booth'),
     );
-    assert.equal(options.length, 2);
-    assert.ok(
-      options.every(
-        (l) => l.state === 'optional' && l.description === 'Optional only',
-      ),
-    );
-    assert.equal(options[1].onRequest, true);
+    assert.equal(options.length, 0);
     assert.equal(wedding.totals.totalPaise, 21350000);
     assert.deepEqual(
       wedding.totals.amounts.map((item) => item.amountPaise),
@@ -1372,3 +1374,29 @@ test(
     assert.equal(await title().inputValue(), '');
   },
 );
+
+test('a new detailed estimate starts with the approved payment schedule', {
+  skip: !process.env.IAM_TEST_MONGODB_URI || !root || !chrome,
+}, async (t) => {
+  process.env.STUDIO_STRUCTURED_ESTIMATES = 'true';
+  const studio = resolve(root!);
+  const { chromium } = await import(join(studio, 'node_modules/playwright-core/index.mjs'));
+  const f = await fixture(t, join(studio, 'dist'));
+  await sampleDefaults(f.c);
+  const browser = await chromium.launch({ executablePath: chrome });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
+  await page.goto(f.origin + '/estimates/structured/new');
+  await page.locator('input[name=email]').fill('owner@example.test');
+  await page.getByLabel('Password', { exact: true }).fill(f.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByText('Payment schedule', { exact: true }).click();
+  const names = page.getByLabel('Milestone name', { exact: true });
+  const values = page.getByLabel('Milestone (%)', { exact: true });
+  assert.deepEqual(await names.evaluateAll((inputs: HTMLInputElement[]) => inputs.map((input) => input.value)), [
+    'Reserve the date', 'First event', 'Final handover',
+  ]);
+  assert.deepEqual(await values.evaluateAll((inputs: HTMLInputElement[]) => inputs.map((input) => input.value)), [
+    '33.33', '33.33', '33.34',
+  ]);
+});

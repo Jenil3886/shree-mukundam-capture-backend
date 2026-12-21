@@ -14,6 +14,7 @@ import {
   staffQuotationRoutes,
 } from './quotationRoutes.js';
 import { randomUUID } from 'node:crypto';
+import { errorDetails, serviceLog } from './serviceLog.js';
 import {
   mountHostedFrontends,
   type HostedFrontends,
@@ -77,29 +78,47 @@ export async function createApp({
       'Content-Security-Policy-Report-Only':
         "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; font-src 'self' data:",
     });
-    if (
-      req.path.startsWith('/api/quotation') ||
-      req.path.startsWith('/api/workspace/quotations/operations')
-    ) {
+    const area = req.path.split('/')[2]?.toLowerCase();
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
       const requestId = randomUUID();
       res.locals.requestId = requestId;
       res.set('X-Request-ID', requestId);
-      const start = performance.now();
-      res.once('finish', () => {
-        if (res.statusCode >= 400)
-          console.warn({
+      const service = [
+        'workspace',
+        'studio',
+        'enquiries',
+        'photos',
+        'quotation',
+      ].includes(area)
+        ? area
+        : 'other';
+      const started = performance.now();
+      const sessionStream = req.path.endsWith('/session/changes');
+      res.once('close', () => {
+        const durationMs = Math.round(performance.now() - started);
+        const disconnected = !res.writableFinished;
+        const failed =
+          res.statusCode >= 500 ||
+          [403, 429].includes(res.statusCode) ||
+          (service === 'quotation' && res.statusCode >= 400);
+        if (
+          failed ||
+          (!sessionStream && (disconnected || durationMs >= 2_000))
+        ) {
+          serviceLog(failed || disconnected ? 'warn' : 'info', 'http.request', {
             requestId,
-            event: req.path.startsWith('/api/quotation')
-              ? 'portal.failure'
-              : 'operations.failure',
-            status: res.statusCode,
-            durationMs: Math.round(performance.now() - start),
+            service,
+            status: disconnected ? undefined : res.statusCode,
+            disconnected,
+            durationMs,
           });
+        }
       });
     }
     next();
   });
   app.set('trust proxy', trustProxy);
+  app.once('shutdown', workspace.closeSessionStreams);
   if (quotationRuntime) {
     await ensureQuotationIndexes(collections);
     const quotations = quotationService(
@@ -107,7 +126,7 @@ export async function createApp({
       db.client,
       quotationRuntime,
     );
-    const staff = staffQuotationRoutes(quotations);
+    const staff = staffQuotationRoutes(quotations, quotationRuntime);
     if (process.env.NODE_ENV !== 'production')
       staff.use(
         '/operations',
@@ -122,50 +141,50 @@ export async function createApp({
     }
     app.locals.staffQuotations = staff;
     app.use(publicQuotationRoutes(quotations, collections, quotationRuntime));
-    const recover = () => {
-      void quotations
-        .recoverPending()
-        .catch(() => console.warn({ event: 'artifact.recovery.failure' }));
-    };
-    recover();
-    const timer = setInterval(recover, 30000);
+    quotations.kickArtifacts();
+    const timer = setInterval(quotations.kickArtifacts, 30_000);
     timer.unref();
-    app.once('shutdown', () => clearInterval(timer));
+    app.once('shutdown', () => {
+      clearInterval(timer);
+      quotations.stopArtifacts();
+    });
   }
 
-  app.get('/livez', (_req, res) => res.status(200).json({ status: 'ok' }));
-  app.get('/healthz', async (_req, res) => {
+  let probe: Promise<boolean> | undefined;
+  let wasReady = true;
+  app.get('/livez', (_req, res) =>
+    res.set('Cache-Control', 'no-store').status(200).json({ status: 'ok' }),
+  );
+  app.get(['/readyz', '/healthz'], async (_req, res) => {
+    probe ??= db
+      .command(
+        { ping: 1 },
+        { timeoutMS: 2_000, signal: AbortSignal.timeout(2_000) },
+      )
+      .then(() => {
+        if (!wasReady) serviceLog('info', 'mongo.readiness.restored', {});
+        wasReady = true;
+        return true;
+      })
+      .catch((error: unknown) => {
+        if (wasReady)
+          serviceLog('warn', 'mongo.readiness.lost', errorDetails(error));
+        wasReady = false;
+        return false;
+      })
+      .finally(() => {
+        probe = undefined;
+      });
+    const ready = await probe;
     res.set('Cache-Control', 'no-store');
-    try {
-      await db.command({ ping: 1 }, { timeoutMS: 2_000 });
-      res.status(200).json({ status: 'ok' });
-    } catch {
-      res.status(503).json({ status: 'unavailable' });
-    }
+    if (!ready) res.set('Retry-After', '2');
+    res
+      .status(ready ? 200 : 503)
+      .json({ status: ready ? 'ok' : 'unavailable' });
   });
   app.use('/api', (req, res, next) => {
     res.set('X-Robots-Tag', 'noindex, nofollow');
     const origin = req.get('Origin');
-    const requestId = res.locals.requestId ?? randomUUID();
-    res.locals.requestId = requestId;
-    res.set('X-Request-ID', requestId);
-    const area = req.path.split('/')[1]?.toLowerCase();
-    const service = ['workspace', 'studio', 'enquiries', 'photos'].includes(
-      area,
-    )
-      ? area
-      : 'other';
-    const started = performance.now();
-    res.once('finish', () => {
-      if (res.statusCode >= 500 || [403, 429].includes(res.statusCode)) {
-        console.warn('API request', {
-          requestId,
-          service,
-          status: res.statusCode,
-          durationMs: Math.round(performance.now() - started),
-        });
-      }
-    });
     res.vary('Origin');
     res.set('X-Content-Type-Options', 'nosniff');
 
@@ -261,7 +280,7 @@ export async function createApp({
       });
       return;
     }
-    if (error.status === 400 || error.status === 413) {
+    if (error?.status === 400 || error?.status === 413) {
       res.status(error.status).json({ message: 'Invalid request.' });
       return;
     }
@@ -271,7 +290,13 @@ export async function createApp({
       'MongoNetworkTimeoutError',
       'MongoOperationTimeoutError',
       'MongoNotConnectedError',
+      'WaitQueueTimeoutError',
     ].includes(error?.name);
+    serviceLog(unavailable ? 'warn' : 'error', 'http.request.failure', {
+      requestId: res.locals.requestId,
+      ...errorDetails(error),
+    });
+    if (unavailable) res.set('Retry-After', '2');
     res.status(unavailable ? 503 : 500).json({
       message:
         'The studio service could not complete the request. Please try again.',

@@ -79,7 +79,20 @@ export function photoRoutes(
     next();
   });
 
-  router.put('/:id', requireOwner, multipart, async (req, res) => {
+  let uploading = false;
+  const reserveUpload: RequestHandler = (_req, res, next) => {
+    if (uploading) {
+      res.set('Retry-After', '2').status(503).json({
+        message:
+          'Another photo is being processed. Try this upload again shortly.',
+      });
+      return;
+    }
+    uploading = true;
+    // The request can disconnect while Sharp or Cloudinary still owns memory.
+    next();
+  };
+  const upload: RequestHandler = async (req, res) => {
     const id = req.params.id;
     if (typeof id !== 'string' || !placementIds.has(id)) {
       res.status(404).json({ message: 'Photo placement not found.' });
@@ -189,6 +202,21 @@ export function photoRoutes(
 
     res.json(publicPhoto(saved));
     if (previous.publicId) void removeIfUnused(previous.publicId);
+  };
+
+  router.put('/:id', requireOwner, reserveUpload, (req, res, next) => {
+    multipart(req, res, (error: unknown) => {
+      if (error) {
+        uploading = false;
+        next(error);
+        return;
+      }
+      void Promise.resolve(upload(req, res, next))
+        .finally(() => {
+          uploading = false;
+        })
+        .catch(next);
+    });
   });
 
   return router;

@@ -94,6 +94,26 @@ type BrandAssets = {
   sans: string;
   gujarati?: string;
 };
+const embed = async (path: string, type: string) =>
+  'data:' + type + ';base64,' + (await readFile(path)).toString('base64');
+export async function quotationFontCss(paths: Omit<BrandAssets, 'logo'>) {
+  return [
+    ['Editorial', await embed(paths.serif, 'font/woff2')],
+    ['Studio', await embed(paths.sans, 'font/woff2')],
+    ...(paths.gujarati
+      ? [['Gujarati', await embed(paths.gujarati, 'font/woff2')]]
+      : []),
+  ]
+    .map(
+      ([family, url]) =>
+        '@font-face{font-family:' +
+        family +
+        ';src:url(' +
+        url +
+        ') format("woff2");font-display:block}',
+    )
+    .join('');
+}
 export function chromeQuotationRenderer(
   executable: string,
   version: string,
@@ -103,26 +123,9 @@ export function chromeQuotationRenderer(
     version,
     async render(content) {
       const work = await mkdtemp(join(tmpdir(), 'shree-quotation-'));
-      const embed = async (path: string, type: string) =>
-        'data:' + type + ';base64,' + (await readFile(path)).toString('base64');
       try {
         const logo = await embed(paths.logo, 'image/png');
-        const fonts = [
-          ['Editorial', await embed(paths.serif, 'font/woff2')],
-          ['Studio', await embed(paths.sans, 'font/woff2')],
-          ...(paths.gujarati
-            ? [['Gujarati', await embed(paths.gujarati, 'font/woff2')]]
-            : []),
-        ]
-          .map(
-            ([family, url]) =>
-              '@font-face{font-family:' +
-              family +
-              ';src:url(' +
-              url +
-              ') format("woff2");font-display:block}',
-          )
-          .join('');
+        const fonts = await quotationFontCss(paths);
         const html = join(work, 'quote.html');
         const pdf = join(work, 'quote.pdf');
         await writeFile(

@@ -1,3 +1,4 @@
+import { covers, type Standard } from './estimateDefaults.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { StructuredVersion } from './structuredEstimateRoutes.js';
@@ -6,7 +7,7 @@ import { WorkspaceError } from './workspaceCommands.js';
 
 export const checksum = (value: Buffer | string) =>
   createHash('sha256').update(value).digest('hex');
-export const templateVersion = 'shree-editorial-4';
+export const templateVersion = 'shree-editorial-9';
 export const acknowledgement =
   'I approve this quotation revision, its scope, payment schedule and terms.';
 const text = z.string().trim().max(4000);
@@ -171,6 +172,8 @@ export function prepareQuotation(
   origin: string,
   now: Date,
   rendererVersion: string,
+  standard: Standard,
+  logo?: string,
 ) {
   const reject = (message: string): never => {
     throw new WorkspaceError(422, message);
@@ -202,7 +205,10 @@ export function prepareQuotation(
   if (!config.phone && !config.email && !config.whatsapp)
     reject('Configure an approved studio contact.');
   for (const topic of config.requiredTopics) {
-    if (!draft.clauses.some((clause) => clause.topic === topic))
+    if (
+      !covers(topic) &&
+      !draft.clauses.some((clause) => clause.topic === topic)
+    )
       reject('Add an approved policy for ' + topic + '.');
   }
   if (
@@ -210,6 +216,9 @@ export function prepareQuotation(
     !input.disclosure
   )
     reject('Disclose the pending venue or event timing in the client notes.');
+  const standardWording = new Set(
+    standard.sections.map((section) => section.text.trim()).filter(Boolean),
+  );
   return {
     ...(config.taxStatement && { taxStatement: config.taxStatement }),
     schemaVersion: 1,
@@ -224,6 +233,7 @@ export function prepareQuotation(
     client: { name: source.client.name, organization: source.client.couple },
     studio: {
       name: config.studioName,
+      ...(logo && { logo }),
       ...(config.legalName && { legalName: config.legalName }),
       phone: config.phone,
       email: config.email,
@@ -255,20 +265,17 @@ export function prepareQuotation(
         }),
       ),
     })),
-    ...(draft.proposal && {
-      proposal: {
-        sections: draft.proposal.sections.filter((s) => s.enabled && s.text),
-        photos: draft.proposal.portfolio ? draft.proposal.photos : [],
-        contacts: draft.proposal.contacts,
-        ...(draft.proposal.contacts && {
-          ...(draft.proposal.instagram && {
-            instagram: draft.proposal.instagram,
-          }),
-          ...(draft.proposal.youtube && { youtube: draft.proposal.youtube }),
-          ...(draft.proposal.maps && { maps: draft.proposal.maps }),
-        }),
-      },
-    }),
+    standard,
+    proposal: {
+      sections: (draft.proposal?.sections ?? []).filter(
+        (s) => s.enabled && s.text && !standardWording.has(s.text.trim()),
+      ),
+      photos: draft.proposal?.portfolio ? draft.proposal.photos : [],
+      contacts: true,
+      instagram: standard.instagram,
+      youtube: standard.youtube,
+      maps: standard.maps,
+    },
     outputs: draft.deliverables.map((item) => ({
       name: item.name,
       quantity: item.quantity,
@@ -301,27 +308,21 @@ export function prepareQuotation(
     })),
     pricing: {
       basePaise: draft.basePaise,
-      lines: draft.lines
-        .map((item, index) => ({
-          name: item.name,
-          treatment: item.state,
-          ...(item.onRequest && { onRequest: true }),
-          ...(item.description && { description: item.description }),
-          ...(item.details && { details: item.details }),
-          ...(item.duration && { duration: item.duration }),
-          ...(item.photo && { photo: item.photo }),
-          quantity: item.quantity,
-          unit: item.unit,
-          unitPaise: item.unitPaise,
-          quotedPaise: totals.priced[index].quotedPaise,
-          scope:
-            draft.events.find((event) => event.id === item.eventId)?.name ?? '',
-        }))
-        .filter(
-          (l) =>
-            l.treatment !== 'optional' ||
-            draft.proposal?.optionalServices !== false,
-        ),
+      lines: draft.lines.map((item, index) => ({
+        name: item.name,
+        treatment: item.state,
+        ...(item.onRequest && { onRequest: true }),
+        ...(item.description && { description: item.description }),
+        ...(item.details && { details: item.details }),
+        ...(item.duration && { duration: item.duration }),
+        ...(item.photo && { photo: item.photo }),
+        quantity: item.quantity,
+        unit: item.unit,
+        unitPaise: item.unitPaise,
+        quotedPaise: totals.priced[index].quotedPaise,
+        scope:
+          draft.events.find((event) => event.id === item.eventId)?.name ?? '',
+      })),
       subtotalPaise: totals.subtotalPaise,
       discountPaise: totals.discountPaise,
       taxPaise: totals.taxPaise,
@@ -338,7 +339,9 @@ export function prepareQuotation(
       due: describeDue(item.due, draft),
       amountPaise: totals.amounts[index].amountPaise,
     })),
-    terms: draft.clauses.map(({ topic, text }) => ({ topic, text })),
+    terms: draft.clauses
+      .filter(({ text }) => !standardWording.has(text.trim()))
+      .map(({ topic, text }) => ({ topic, text })),
     disclosure: input.disclosure,
     exclusions: input.exclusions,
     acknowledgement,

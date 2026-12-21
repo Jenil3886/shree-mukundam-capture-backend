@@ -1,3 +1,8 @@
+import { documentRegister } from './documentRegister.js';
+import { auditDocumentNumbers } from './documentAudit.js';
+import { claimNewDocuments, prepareDocumentSequences } from './documentNumbers.js';
+import { documentDay, workspaceDocumentFilename } from './documentNames.js';
+import { estimateDefaults, requireDefaults, contactLinks } from './estimateDefaults.js';
 import { structuredEstimateRoutes } from './structuredEstimateRoutes.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
@@ -10,7 +15,7 @@ import {
 } from './assignments.js';
 import { readReport } from './reporting.js';
 import { teamPayRoutes } from './teamPay.js';
-import { billingRoutes } from './billing.js';
+import { allocateInOrder, billingRoutes, post, report } from './billing.js';
 import { editingRoutes, cancelEditing } from './editing.js';
 import { memberRoutes } from './teamMembers.js';
 import { activityPage, activityQuery } from './activityLog.js';
@@ -30,6 +35,8 @@ import type { WorkspaceAccessOptions } from './workspaceAccess.js';
 import { hasPermission } from './permissions.js';
 import {
   allShoots,
+  toPaise,
+  onMilestone,
   studioBrand,
   studioContactText,
   type StudioData,
@@ -403,7 +410,64 @@ export function workspaceRecords(
       if (requested.crew.some((name) => !prior?.crew.includes(name)))
         throw new WorkspaceError(422, 'Add crew using Work Assignments.');
     }
-    const { data, result } = applyCommand(before.data, body.command, actor);
+    let command = requested;
+    if (requested.type === 'quote.save' && !requested.id && !requested.version.paymentTerms) {
+      const { approvedPaymentTerms } = await estimateDefaults(collections);
+      if (approvedPaymentTerms) {
+        command = {
+          ...requested,
+          version: {
+            ...requested.version,
+            paymentTerms: approvedPaymentTerms.map((term) => ({ ...term, mode: 'percentage' })),
+          },
+        };
+      }
+    }
+    if (['quote.issue', 'quote.accept', 'bill.issue', 'payment.record', 'expense.pay'].includes(command.type))
+      await prepareDocumentSequences(collections, before.data);
+    const { data, result } = applyCommand(before.data, command, actor);
+    // Only the new document receives today's defaults. Reprints reuse the stored snapshot.
+    if (
+      requested.type === 'quote.issue' &&
+      !before.data.documents.some((d) => d.id === result.id)
+    ) {
+      const doc = data.documents.find((d) => d.id === result.id);
+      if (!doc) throw new WorkspaceError(422, 'Estimate snapshot unavailable.');
+      const standard = await requireDefaults(collections);
+      const config = (
+        await collections.quoteConfiguration.findOne({ _id: 'studio' })
+      )?.value;
+      const approved = config?.approved ? config : undefined;
+      if (
+        !doc.studio.contacts.trim() &&
+        !doc.studio.email.trim() &&
+        !(approved?.phone || approved?.email || approved?.whatsapp)
+      )
+        throw new WorkspaceError(
+          422,
+          'Complete studio contact details before issuing.',
+        );
+      // Older forms copied the studio's reusable wording into every draft.
+      const standardText = new Set(
+        standard.sections
+          .map((section) => section.text)
+          .map((text) => text.trim())
+          .filter(Boolean),
+      );
+      doc.terms = (doc.terms ?? '').trim();
+      for (const repeated of standardText) {
+        if (doc.terms === repeated) doc.terms = '';
+        else if (doc.terms.endsWith('\n\n' + repeated))
+          doc.terms = doc.terms.slice(0, -repeated.length).trimEnd();
+      }
+      doc.standard = {
+        ...standard,
+        startOnNewPage: true,
+        formattedTerms: true,
+        quotationLayout: 1,
+        links: contactLinks(standard, approved),
+      };
+    }
     const entry = {
       requestId: body.requestId,
       digest,
@@ -427,13 +491,17 @@ export function workspaceRecords(
               .find((q) => q.id === operation.id)
               ?.versions.at(-1)?.events ?? [],
           ) > 0);
+      const recording = operation.type === 'quote.accept' && operation.recordOnly;
       const converting =
-        operation.type === 'quote.accept' &&
+        operation.type === 'quote.accept' && !recording &&
         !before.data.quotes.find((q) => q.id === operation.id)?.bookingId;
       if (
         converting ||
+        recording ||
         savedCrew ||
         operation.type === 'expense.create' ||
+        operation.type === 'expense.pay' ||
+        operation.type === 'quote.issue' ||
         operation.type === 'booking.change' ||
         operation.type === 'shoot.crew' ||
         operation.type === 'shoot.reschedule' ||
@@ -453,7 +521,43 @@ export function workspaceRecords(
                   'Choose a standalone editing job.',
                 );
             }
+            if (operation.type === 'quote.accept' && (recording || converting)) {
+              const booking = data.bookings.find(row => row.id === result.id);
+              const quote = data.quotes.find(row => row.id === operation.id)!;
+              if (converting && booking && before.data.quotes.find(row => row.id === quote.id)?.accepted === operation.version) {
+                const due = booking.milestones.reduce((sum, row) =>
+                  sum + (row.paymentTrigger === 'booking' || row.paymentTrigger === 'acceptance' ? toPaise(row.amount) : 0), 0);
+                let applied = 0;
+                for (const paymentId of new Set(operation.advancePayments ?? [])) {
+                  const ledger = report(data, []);
+                  const receipt = ledger.payments.find(p => p.id === paymentId && p.client === booking.clientId && p.available > 0);
+                  if (!receipt) throw new WorkspaceError(422, 'One of the selected payments has no available credit.');
+                  const project = ledger.projects.find(p => p.id === booking.id)!;
+                  const splits = allocateInOrder(project, receipt.available);
+                  if (!splits.length) break;
+                  post(data, [], { requestId: body.requestId, revision: before.revision, client: booking.clientId,
+                    operation: {type:'allocate', payment: receipt.id, splits} }, actor.email, actor.role === 'owner');
+                  applied += splits.reduce((sum,line)=>sum+line.paise,0);
+                }
+                const order = data.documents.find(document => document.id === booking.orderId)!;
+                order.received = applied / 100;
+                order.rows = booking.milestones.map(row => ({
+                  label: row.label, agreed: row.amount,
+                  value: onMilestone(data, booking.id, row.id),
+                }));
+                if (applied < due && (actor.role !== 'owner' || !operation.advanceException))
+                  throw new WorkspaceError(422, 'Apply the expected advance or record an Owner exception for the shortfall.');
+                if (applied < due)
+                  booking.activity.push('Advance shortfall approved by ' + actor.email + ' · ' + operation.advanceException);
+              }
+              await workspaceAudit.insertOne({
+                actor: actor.email, category: 'business', operationId: body.requestId,
+                action: recording ? 'quote.acceptanceRecorded' : 'quote.bookingConfirmed',
+                projectId: booking?.id, target: operation.id, timestamp: new Date(), result: 'success',
+              }, {session});
+            }
             const updated = await write(session);
+            if (updated) await claimNewDocuments(collections, session, before.data, data);
             if (updated && (savedCrew || converting)) {
               const booking = converting
                 ? data.bookings.find((b) => b.id === result.id)
@@ -519,7 +623,9 @@ export function workspaceRecords(
             if (
               updated &&
               (operation.type === 'payment.record' ||
-                operation.type === 'bill.issue')
+                operation.type === 'bill.issue' ||
+                operation.type === 'quote.issue' ||
+                operation.type === 'expense.pay')
             ) {
               await collections.workspaceAudit.insertOne(
                 {
@@ -531,6 +637,8 @@ export function workspaceRecords(
                       ? operation.bookingId
                       : operation.id,
                   action: operation.type,
+                  documentNumber: data.documents.find((doc) => doc.id === result.id)?.number ??
+                    (operation.type === 'expense.pay' ? data.documents.at(-1)?.number : undefined),
                   target: result.id,
                   timestamp: new Date(),
                   result: 'success',
@@ -632,6 +740,7 @@ export function workspaceRecords(
             actor: 1,
             projectId: 1,
             crew: 1,
+            documentNumber: 1,
             result: 1,
           },
         },
@@ -695,6 +804,29 @@ export function workspaceRecords(
       ),
     );
   });
+  router.get('/document-register', canReadDocuments, async (req, res) => {
+    const params = z.object({
+      q: z.string().max(160).default(''),
+      page: z.coerce.number().int().min(1).max(1000000).default(1),
+    }).safeParse(req.query);
+    if (!params.success) throw new WorkspaceError(422, 'Check the search and page.');
+    const includeTeam = res.locals.workspaceActor.role === 'owner';
+    const result = await client.withSession((session) =>
+      session.withTransaction(
+        () => documentRegister(collections, session, includeTeam, params.data.q, params.data.page),
+        { readConcern: { level: 'snapshot' } },
+      ),
+    );
+    res.json(result);
+  });
+  router.get('/document-number-audit', onlyOwner, async (_req, res) => {
+    const result = await client.withSession((session) =>
+      session.withTransaction(() => auditDocumentNumbers(collections, session), {
+        readConcern: { level: 'snapshot' },
+      }),
+    );
+    res.json(result);
+  });
   router.get('/documents/:id', canReadDocuments, async (req, res) => {
     const { data } = await getData();
     const document = data.documents.find((d) => d.id === req.params.id);
@@ -702,7 +834,13 @@ export function workspaceRecords(
       res.status(404).json({ message: 'Document not found.' });
       return;
     }
-    res.json(document);
+    const audit = !document.issuedOn
+      ? await collections.workspaceAudit.findOne({
+          target: document.id, action: { $in: ['quote.issue', 'bill.issue', 'payment.record'] },
+        }, { projection: { timestamp: 1 } })
+      : null;
+    const pdfFilename = workspaceDocumentFilename(document, audit?.timestamp && documentDay(audit.timestamp));
+    res.json({ ...document, pdfFilename });
   });
   router.get('/team/members', onlyOwner, async (_req, res) => {
     const members = await users

@@ -108,10 +108,7 @@ export function commercialReview(d: Estimate) {
       flag(o.name, 'Deadline precedes coverage completion.', 'warning');
   }
   for (const m of d.milestones)
-    if (
-      m.due.anchor === 'booking' &&
-      (/advance|deposit|prepay/i.test(m.name) || (m.due.days ?? 0) < 0)
-    )
+    if (m.due.anchor === 'booking' && (m.due.days ?? 0) < 0)
       flag(
         m.name,
         'Use quotation acceptance for an advance required before confirmation.',

@@ -1,3 +1,4 @@
+import { defaultPaymentTermsSchema } from './estimatePayments.js';
 import { z } from 'zod';
 import { crewRequirements, crewTotal, maxPositions } from './crew.js';
 import { WorkspaceError } from './workspaceCommands.js';
@@ -20,7 +21,7 @@ export const units = [
   'copy',
   'package',
 ] as const;
-const unit = z.enum(units);
+const unit = z.string().trim().min(1).max(64);
 const ref = z.strictObject({ id, revision: z.int().positive() });
 const row = z.strictObject({ id, name });
 const measure = z.strictObject({
@@ -238,9 +239,23 @@ const variant = row.extend({
   unitPaise: paise,
   specifications: notes,
 });
+export const serviceSchema = catalogBase.extend({
+  ...presentation,
+  description: notes,
+  clientDescription: notes.optional(),
+  kind: z.literal('service'),
+  includeByDefault: z.boolean().optional(),
+  hideRateUnit: z.boolean().optional(),
+  displayOrder: z.int().min(0).max(9999).optional(),
+  unit,
+  unitPaise: paise,
+  variants: z.array(variant).max(30),
+});
 export const catalogSchema = z.discriminatedUnion('kind', [
   catalogBase.extend({
     kind: z.literal('proposal'),
+    approvedStandard: z.boolean().optional(),
+    paymentTerms: defaultPaymentTermsSchema.optional(),
     proposal,
     preset: z.enum([
       'Studio default',
@@ -251,17 +266,7 @@ export const catalogSchema = z.discriminatedUnion('kind', [
       'Custom',
     ]),
   }),
-  catalogBase.extend({
-    ...presentation,
-    description: notes,
-    clientDescription: notes.optional(),
-    kind: z.literal('service'),
-    includeByDefault: z.boolean().optional(),
-    displayOrder: z.int().min(0).max(9999).optional(),
-    unit,
-    unitPaise: paise,
-    variants: z.array(variant).max(30),
-  }),
+  serviceSchema,
   catalogBase.extend({
     kind: z.literal('equipment'),
     variants: z.array(row.extend({ specifications: notes })).max(30),
@@ -311,33 +316,10 @@ function percent(amount: number, basisPoints: number) {
   return Math.floor((amount * basisPoints + 5000) / 10000);
 }
 
-export function calculate(
-  scope: Pick<Scope, 'basePaise' | 'lines' | 'discount' | 'milestones'>,
+export function calculateMilestones(
+  totalPaise: number,
+  schedule: readonly Pick<Scope['milestones'][number], 'id' | 'mode' | 'value'>[],
 ) {
-  const priced = scope.lines.map((item) => {
-    const quotedPaise = item.quantity * item.unitPaise;
-    if (quotedPaise > maxPaise)
-      invalid('Price line exceeds the supported amount.');
-    return {
-      id: item.id,
-      quotedPaise,
-      payablePaise: item.state === 'extra' ? quotedPaise : 0,
-    };
-  });
-  const subtotalPaise =
-    scope.basePaise +
-    priced.reduce((total, item) => total + item.payablePaise, 0);
-  if (subtotalPaise > maxPaise)
-    invalid('Estimate exceeds the supported amount.');
-  if (scope.discount.mode === 'percentage' && scope.discount.value > 10000)
-    invalid('Discount cannot exceed 100%.');
-  const discountPaise =
-    scope.discount.mode === 'fixed'
-      ? scope.discount.value
-      : percent(subtotalPaise, scope.discount.value);
-  if (discountPaise > subtotalPaise) invalid('Discount exceeds the subtotal.');
-  const totalPaise = subtotalPaise - discountPaise;
-  const schedule = scope.milestones;
   const remaining = schedule.filter((item) => item.mode === 'remaining');
   if (remaining.length > 1) invalid('Use one remaining-balance milestone.');
   if (schedule.some((item) => item.mode === 'percentage' && item.value > 10000))
@@ -377,6 +359,36 @@ export function calculate(
   } else if (schedule.length && residual !== 0) {
     invalid('Payment milestones must reconcile to the final payable amount.');
   }
+  return amounts;
+}
+
+export function calculate(
+  scope: Pick<Scope, 'basePaise' | 'lines' | 'discount' | 'milestones'>,
+) {
+  const priced = scope.lines.map((item) => {
+    const quotedPaise = item.quantity * item.unitPaise;
+    if (quotedPaise > maxPaise)
+      invalid('Price line exceeds the supported amount.');
+    return {
+      id: item.id,
+      quotedPaise,
+      payablePaise: item.state === 'extra' ? quotedPaise : 0,
+    };
+  });
+  const subtotalPaise =
+    scope.basePaise +
+    priced.reduce((total, item) => total + item.payablePaise, 0);
+  if (subtotalPaise > maxPaise)
+    invalid('Estimate exceeds the supported amount.');
+  if (scope.discount.mode === 'percentage' && scope.discount.value > 10000)
+    invalid('Discount cannot exceed 100%.');
+  const discountPaise =
+    scope.discount.mode === 'fixed'
+      ? scope.discount.value
+      : percent(subtotalPaise, scope.discount.value);
+  if (discountPaise > subtotalPaise) invalid('Discount exceeds the subtotal.');
+  const totalPaise = subtotalPaise - discountPaise;
+  const amounts = calculateMilestones(totalPaise, scope.milestones);
   return {
     priced,
     subtotalPaise,

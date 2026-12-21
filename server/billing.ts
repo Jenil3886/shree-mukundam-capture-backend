@@ -1,3 +1,4 @@
+import { claimNewDocuments, prepareDocumentSequences } from './documentNumbers.js';
 import { createHash, randomUUID as uid } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -76,6 +77,7 @@ const op = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('collect'),
+    autoProject: id.optional(),
     paise: positive,
     date,
     mode: z.enum(['Cash', 'UPI', 'Bank Transfer']),
@@ -104,6 +106,13 @@ const op = z.discriminatedUnion('type', [
     milestone: milestoneId.optional(),
     reason,
     kind: z.enum(['Correction', 'Refund']),
+  }),
+  z.strictObject({
+    type: z.literal('timing'),
+    ...project,
+    milestone: milestoneId,
+    due: date,
+    reason,
   }),
   z.strictObject({ type: z.literal('statement') }),
 ]);
@@ -189,12 +198,13 @@ export function report(d: StudioData, jobs: EditingJob[]) {
     const invoice = latest && !voids.has(latest.id) ? latest : undefined;
     const billed = invoice ? toPaise(invoice.total) : 0,
       paid = toPaise(netReceived(d, id));
-    const last = history.at(-1);
+    const last = history.findLast((entry) => entry.type !== 'timing');
     const cancelled = (booking?.status || job?.state) === 'Cancelled';
     return {
       id,
       client,
       name,
+      reference: booking ? d.documents.find((doc) => doc.id === booking.orderId)?.number : job?.ref,
       structured: !!booking?.acceptedOn,
       kind: booking ? 'Photography' : 'Editing',
       cancelled,
@@ -282,6 +292,26 @@ export function report(d: StudioData, jobs: EditingJob[]) {
     }),
   };
 }
+// Apply in agreed order, independent of trigger dates. Any surplus stays on the receipt.
+export function allocateInOrder(
+  project: ReturnType<typeof report>['projects'][number],
+  paise: number,
+): Split[] {
+  if (project.agreed === null || (project.cancelled && !project.settled))
+    reject('Settle the cancellation or agree pricing first.');
+  let left = Math.min(paise, project.remaining);
+  const lines: Split[] = [];
+  for (const row of project.milestones ?? [
+    { id: undefined, remaining: left },
+  ]) {
+    const applied = Math.min(left, row.remaining);
+    if (applied <= 0) continue;
+    lines.push({ project: project.id, milestone: row.id, paise: applied });
+    left -= applied;
+  }
+  return lines;
+}
+
 export function post(
   d: StudioData,
   jobs: EditingJob[],
@@ -291,7 +321,10 @@ export function post(
 ) {
   const op = body.operation,
     client = must(d.clients.find((c) => c.id === body.client));
-  if (!isOwner && ['reverse', 'void', 'settle', 'release'].includes(op.type))
+  if (
+    !isOwner &&
+    ['reverse', 'void', 'settle', 'release', 'timing'].includes(op.type)
+  )
     reject('Owner approval required.', 403);
   if (
     'project' in op &&
@@ -377,8 +410,22 @@ export function post(
     });
     if (balance)
       lines.push({ label: 'Unallocated client advance', value: balance / 100 });
+    const allocations = splits(p);
+    const linked = [...new Set(allocations.map((line) => line.project))];
+    const completelyPaid = linked.length > 0 && !balance && linked.every((key) =>
+      get(key).remaining === sum(allocations.filter((line) => line.project === key).map((line) => line.paise)));
+    const advance = !linked.length || allocations.every((line) => d.bookings
+      .find((booking) => booking.id === line.project)?.milestones
+      .some((row) => row.id === line.milestone &&
+        (row.paymentTrigger === 'booking' || row.paymentTrigger === 'acceptance')));
+    const receiptType = p.kind !== 'Payment' ? undefined
+      : completelyPaid ? 'FinalReceipt' : advance ? 'AdvanceReceipt' : 'PartialReceipt';
     p.receiptId = snapshot({
       kind: 'Payment Receipt',
+      receiptType,
+      ...(linked.length === 1 && {
+        projectReference: get(linked[0]).reference,
+      }),
       total: p.amount,
       transaction: {
         amount: p.amount,
@@ -418,7 +465,12 @@ export function post(
         'Similar payment already recorded. Confirm this is a separate transaction.',
         409,
       );
-    check(op.splits, op.paise);
+    if (op.autoProject && op.splits.length)
+      reject('Choose automatic or manual allocation.');
+    const lines = op.autoProject
+      ? allocateInOrder(get(op.autoProject), op.paise)
+      : op.splits;
+    check(lines, op.paise);
     receipt({
       id: uid(),
       clientId: client.id,
@@ -428,7 +480,7 @@ export function post(
       kind: 'Payment',
       reference: op.reference,
       note: op.note,
-      splits: op.splits,
+      splits: lines,
       bookingId: '',
       milestoneId: '',
       receiptId: '',
@@ -515,6 +567,16 @@ export function post(
       actor,
       at: event.at,
     });
+  } else if (op.type === 'timing') {
+    const target = get(op.project);
+    const milestone = must(
+      target.milestones?.find((m) => m.id === op.milestone),
+    );
+    if (target.cancelled || milestone.remaining <= 0)
+      reject('Choose an outstanding milestone on an active booking.');
+    event.project = target.id;
+    event.source = milestone.id;
+    event.due = op.due;
   } else if (op.type === 'statement') {
     const billed = sum(projects.map((p) => p.billed)),
       received = sum(payments.map((p) => toPaise(p.amount)));
@@ -645,6 +707,7 @@ export function post(
           const draft = must(p.draft);
           snapshot({
             jobId: p.id,
+            projectReference: p.reference,
             total: p.agreed / 100,
             received: p.paid / 100,
             note: draft.reason,
@@ -747,7 +810,10 @@ export function billingRoutes(c: StudioCollections, client: MongoClient) {
         const jobs = await c.editingJobs
           .find({ clientId: body.client }, { session })
           .toArray();
+        await prepareDocumentSequences(c, w.data, session);
+        const before = { ...w.data, documents: [...w.data.documents] };
         const result = post(w.data, jobs, body, email, role === 'owner');
+        await claimNewDocuments(c, session, before, w.data);
         const event = w.data.finance!.at(-1)!;
         if (
           event.project &&
@@ -797,6 +863,7 @@ export function billingRoutes(c: StudioCollections, client: MongoClient) {
             category: 'business',
             actor: email,
             action: 'billing.' + op.type,
+            documentNumber: w.data.documents.find((doc) => doc.id === event.doc)?.number,
             operationId: body.requestId,
             projectId: 'project' in op ? op.project : undefined,
             target: result.id || body.client,
