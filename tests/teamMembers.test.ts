@@ -1,3 +1,4 @@
+import { sampleDefaults } from './estimateDefaultsFixture.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
@@ -1864,6 +1865,7 @@ test(
           request: 'Photos',
           followup: '2026-01-01',
         });
+        const depositId = randomUUID();
         const quote = await command({
           type: 'quote.save',
           client,
@@ -1881,14 +1883,21 @@ test(
             ],
             deliverables: ['Reels'],
             price: 3100,
+            paymentTerms: [
+              { id: depositId, name: 'Reservation deposit', paymentTrigger: 'booking', mode: 'percentage', value: 5000 },
+              { id: randomUUID(), name: 'On delivery', paymentTrigger: 'delivery', mode: 'remaining', value: 0 },
+            ],
             discount: 100,
             extras: 0,
             terms: 'Terms',
             change: '',
           },
         });
+        await sampleDefaults(studioCollections(db));
+        await command({ type: 'quote.issue', id: quote, version: 1 });
         const booking = await command({
           type: 'quote.accept',
+          clientAccepted: true,
           id: quote,
           version: 1,
         });
@@ -1969,7 +1978,7 @@ test(
           mode: 'UPI',
           note: '',
           reference: 'studio-advance',
-          splits: [{ project: booking, milestone: 'advance', paise: 30000 }],
+          splits: [{ project: booking, milestone: depositId, paise: 30000 }],
         };
         await send('billing', {
           client: booked.clientId,

@@ -1,3 +1,4 @@
+import { sampleDefaults } from './estimateDefaultsFixture.js';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -28,8 +29,6 @@ const address = 'fixture@example.test';
 const client = { name: 'Mira and Dev', couple: '', phone: '', address: '' };
 const uid = randomUUID;
 const config = {
-  taxStatement:
-    'Sample only · No additional tax is included in this illustration.',
   approved: true,
   studioName: 'Shree Capture',
   timezone: 'Asia/Kolkata',
@@ -317,6 +316,7 @@ async function local(
     };
     return customize?.(value) ?? value;
   });
+  await sampleDefaults(f.c);
   async function staff(
     path: string,
     body?: object,
@@ -435,6 +435,7 @@ test(
   async (t) => {
     const f = await local(t);
     const portraitScope = portrait();
+    portraitScope.clauses = [];
     portraitScope.deliverables[0].description =
       'A curated selection of individually edited portraits in natural colour.';
     const id = await f.save(portraitScope);
@@ -444,6 +445,29 @@ test(
     await f.staff('issue', quotationInput(id), 403, 'manager');
     const portraitInput = quotationInput(id);
     const preview = await f.staff('preview', portraitInput);
+    assert.match(preview.previewHtml, /Additional Services &amp; Charges/);
+    assert.doesNotMatch(
+      preview.previewHtml,
+      /Payment schedule|Sample only|>Discount</i,
+    );
+    assert.match(preview.previewHtml, /Terms &amp; Conditions[\s\S]*Payment milestones for this quotation[\s\S]*Session fee/);
+    const disclosure = 'Configured tax disclosure for this test.';
+    const withTax = quotationBody({ ...preview, taxStatement: disclosure });
+    assert.match(
+      withTax,
+      /Configured tax disclosure for this test\.[\s\S]*Total Payable/,
+    );
+    const previousTemplate = quotationBody({
+      ...preview,
+      templateVersion: 'shree-editorial-6',
+    });
+    assert.match(previousTemplate, /Payment schedule/);
+    assert.match(previousTemplate, /Additional Services &amp; Enhancements/);
+    assert.equal(preview.standard.rates.length, 3);
+    assert.match(preview.studio.logo, /^data:image\/png;base64,/);
+    assert.ok(preview.previewHtml.includes(preview.studio.logo));
+    assert.equal(preview.pricing.lines.length, portraitScope.lines.length);
+    assert.doesNotMatch(preview.previewHtml, /PRIVATE-RATE-NOTES/);
     assert.equal(preview.pricing.totalPaise, 1250001);
     assert.equal(preview.milestones[0].amountPaise, 1250001);
     assert.doesNotMatch(
@@ -484,15 +508,20 @@ test(
     );
     const view = await f.publicCall('view', access.token);
     assert.equal(view.state, 'issued');
-    assert.equal(view.content.number, preview.number);
+    assert.equal(preview.number, 'Draft');
+    assert.equal(view.content.number, 'EST-000001');
+    assert.equal(view.filename, 'ShreeCapture_Quotation_EST-000001-V1_Mira-and-Dev_2026-12-17.pdf');
     assert.doesNotMatch(
       JSON.stringify(view),
       /PRIVATE-STAFF-OUTPUT-MARKER|fixture@example/,
     );
     assert.equal((await f.publicResponse('view', id)).status, 404);
-    const clientBytes = Buffer.from(
-      await (await f.publicResponse('pdf', access.token)).arrayBuffer(),
-    );
+    const file = await f.publicResponse('pdf', access.token);
+    assert.match(file.headers.get('content-disposition')!, /ShreeCapture_Quotation_EST-000001-V1_Mira-and-Dev_2026-12-17\.pdf/);
+    const clientBytes = Buffer.from(await file.arrayBuffer());
+    const staffFile = await f.call('quotations/' + id + '/1/pdf');
+    assert.equal(staffFile.headers.get('content-disposition'), file.headers.get('content-disposition'));
+    assert.deepEqual(Buffer.from(await staffFile.arrayBuffer()), portraitPdf);
     assert.deepEqual(clientBytes, portraitPdf);
 
     const { chromium } = await import(
@@ -521,6 +550,11 @@ test(
         fullPage: true,
       });
     await page.setViewportSize({ width: 390, height: 844 });
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download archived PDF' }).click();
+    const downloaded = await download;
+    assert.equal(downloaded.suggestedFilename(), view.filename);
+    if (output) await downloaded.saveAs(join(output, downloaded.suggestedFilename()));
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth),
       390,
@@ -560,7 +594,11 @@ test(
     assert.equal(acceptance?.pdfChecksum, portraitArtifact.checksum);
     assert.equal(acceptance?.checksum, view.checksum);
     assert.equal((await f.current()).data.bookings.length, 0);
-    await f.send({ type: 'quote.accept', id, version: 1 }, 'owner', 422);
+    await f.send(
+      { type: 'quote.accept', clientAccepted: true, id, version: 1 },
+      'owner',
+      422,
+    );
     await f.publicCall('challenge', access.token, {}, 409);
     const acceptedLink = await f.share(id, 1, true);
     assert.equal(
@@ -599,19 +637,7 @@ test(
     engagement.events[0].end = '';
     engagement.deliverables[0].description =
       'A collection of the ring exchange, candid moments and family portraits.';
-    engagement.proposal = {
-      contacts: true,
-      portfolio: false,
-      photos: [],
-      optionalServices: true,
-      sections: [
-        {
-          heading: 'Thank you',
-          text: 'Thank you for inviting us to photograph your engagement. Let us know if there is a family grouping you would especially like us to capture.',
-          enabled: true,
-        },
-      ],
-    };
+    engagement.clauses = [];
     const engagementId = await f.save(engagement);
     await f.staff('issue', {
       ...quotationInput(engagementId),
@@ -629,6 +655,7 @@ test(
         ),
       );
     const weddingScope = wedding();
+    weddingScope.clauses = [];
     weddingScope.clauses.push({
       id: uid(),
       topic: 'Custom',
@@ -683,8 +710,48 @@ test(
       unitPaise: 0,
       onRequest: true,
     });
+    const cardPath = 'structured-estimates/defaults/rate-card';
+    const importBody = { requestId: uid(), revision: 0, publish: true };
+    assert.equal((await f.call(cardPath, importBody, 'manager')).status, 403);
+    await f.c.estimateCatalog.updateMany(
+      { 'value.kind': 'service' },
+      { $set: { 'value.archived': true } },
+    );
+    const importRates = async (body: typeof importBody) => {
+      const response = await f.call(cardPath, body);
+      assert.equal(response.status, 200, await response.clone().text());
+      return await response.json();
+    };
+    assert.equal((await importRates(importBody)).version, 19);
+    assert.equal((await importRates(importBody)).version, 19);
+    assert.equal(
+      (await importRates({ ...importBody, requestId: uid() })).version,
+      0,
+    );
     const weddingId = await f.save(weddingScope);
-    await f.staff('issue', quotationInput(weddingId));
+    const weddingReviewInput = {
+      ...quotationInput(weddingId),
+      disclosure:
+        'Layout review sample only. Contact details and policies are test fixtures.',
+    };
+    const approveDefaults = async () => {
+      const entry = await f.c.estimateCatalog.findOne({
+        head: true,
+        'value.kind': 'proposal',
+        'value.preset': 'Studio default',
+      });
+      assert.ok(entry && entry.value.kind === 'proposal');
+      const response = await f.call('structured-estimates/defaults', {
+        requestId: uid(),
+        id: entry.id,
+        revision: entry.revision,
+        value: { ...entry.value, approvedStandard: true },
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+    };
+    await f.staff('issue', weddingReviewInput, 422);
+    await approveDefaults();
+    await f.staff('issue', weddingReviewInput);
     await f.waitArtifact(weddingId + ':1');
     const original = Buffer.from(
       await (await f.call('quotations/' + weddingId + '/1/pdf')).arrayBuffer(),
@@ -693,7 +760,125 @@ test(
     const firstView = await f.publicCall('view', firstLink.token);
     assert.equal(firstView.content.pricing.totalPaise, 21350000);
     assert.match(firstView.html, /Price on request/);
-    assert.match(firstView.html, /Documentary/);
+    assert.match(firstView.html, /Documentary/i);
+    assert.equal(
+      (firstView.html.match(/Additional Services &amp; Enhancements/g) ?? [])
+        .length,
+      1,
+    );
+    assert.doesNotMatch(firstView.html, /Optional upgrades/);
+    assert.deepEqual(
+      firstView.content.standard.rates.map(
+        (r: { price: number | null }) => r.price,
+      ),
+      [
+        1500000,
+        2100000,
+        2300000,
+        2500000,
+        2650000,
+        3100000,
+        3350000,
+        4350000,
+        null,
+        2500000,
+        1500000,
+        1500000,
+        1000000,
+        2500000,
+        1200000,
+        2000000,
+        2000000,
+        60000,
+        1000000,
+      ],
+    );
+    assert.equal(
+      firstView.content.standard.rates.filter((r: { unit: string }) => r.unit)
+        .length,
+      1,
+    );
+    const weddingPreview = await f.staff('preview', weddingReviewInput);
+    assert.equal(weddingPreview.standard.rates.length, 19);
+    assert.match(
+      weddingPreview.previewHtml,
+      /Total Payable<\/div><strong>₹2,13,500<\/strong>/,
+    );
+    assert.match(
+      weddingPreview.previewHtml,
+      /Discount<\/div><strong>−₹1,500\.01<\/strong>/,
+    );
+    assert.doesNotMatch(
+      weddingPreview.previewHtml,
+      /<h2>Payment schedule<\/h2>/,
+    );
+    assert.match(weddingPreview.previewHtml, /Terms &amp; Conditions[\s\S]*Payment milestones for this quotation[\s\S]*₹1,06,750[\s\S]*₹64,050[\s\S]*₹42,700/);
+    assert.deepEqual(
+      weddingPreview.milestones.map(
+        (m: { amountPaise: number }) => m.amountPaise,
+      ),
+      [10675000, 6405000, 4270000],
+    );
+    assert.match(weddingPreview.previewHtml, /Covers all agreed functions/);
+    assert.match(weddingPreview.previewHtml, /4K Cinematic/i);
+    assert.match(weddingPreview.previewHtml, /Coverage:.*Sangeet/);
+    assert.match(weddingPreview.previewHtml, /Best Regards/);
+    assert.match(
+      weddingPreview.previewHtml,
+      /href="mailto:studio@example.test"/,
+    );
+    assert.deepEqual(
+      Buffer.from(
+        await (await f.publicResponse('pdf', firstLink.token)).arrayBuffer(),
+      ),
+      original,
+    );
+    if (output) {
+      const mobile = await browser.newPage({
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        deviceScaleFactor: 1,
+        hasTouch: true,
+      });
+      const printPreview = await browser.newPage();
+      await printPreview.setContent(weddingPreview.previewHtml);
+      await printPreview.evaluate(() => document.fonts.ready);
+      await printPreview.pdf({
+        path: join(output, 'wedding-printed-preview.pdf'),
+        preferCSSPageSize: true,
+        printBackground: true,
+      });
+      await printPreview.close();
+      await mobile.setContent(weddingPreview.previewHtml);
+      assert.equal(
+        await mobile.evaluate(() => document.documentElement.scrollWidth),
+        390,
+      );
+      await mobile
+        .getByRole('heading', { name: 'Additional Services & Charges' })
+        .scrollIntoViewIfNeeded();
+      await mobile.screenshot({
+        path: join(output, 'wedding-preview-mobile.png'),
+      });
+      await mobile.goto(firstLink.url);
+      await mobile
+        .getByRole('heading', {
+          name: 'Three-day wedding photography',
+          exact: true,
+        })
+        .waitFor();
+      await mobile
+        .getByRole('heading', { name: 'Terms & Conditions', exact: true })
+        .scrollIntoViewIfNeeded();
+      assert.equal(
+        await mobile.evaluate(() => document.documentElement.scrollWidth),
+        390,
+      );
+      await mobile.screenshot({
+        path: join(output, 'wedding-portal-mobile.png'),
+      });
+      await mobile.close();
+    }
     assert.doesNotMatch(
       JSON.stringify(firstView),
       /OMITTED-MARKER|PRIVATE-STAFF-OUTPUT-MARKER/,
@@ -738,6 +923,33 @@ test(
       ).message,
       revisionRequest.message,
     );
+    const rate = await f.c.estimateCatalog.findOne({
+      head: true,
+      'value.name': '8 × 12 ft',
+    });
+    assert.ok(rate);
+    const changed = await f.call(
+      'structured-estimates/defaults/rate-card/prices',
+      {
+        requestId: uid(),
+        revision: 0,
+        changes: [
+          {
+            id: rate.id,
+            revision: rate.revision,
+            included: true,
+            base: { unitPaise: 444400, onRequest: false },
+            variants: [],
+          },
+        ],
+      },
+    );
+    assert.equal(changed.status, 200, await changed.clone().text());
+    assert.equal(
+      (await f.publicCall('view', firstLink.token)).content.standard.rates[0]
+        .price,
+      1500000,
+    );
     const jpeg = await page.evaluate(() => {
       const canvas = document.createElement('canvas');
       canvas.width = 32;
@@ -762,6 +974,8 @@ test(
       weddingId,
       1,
     );
+    await f.staff('issue', quotationInput(weddingId, 2), 422);
+    await approveDefaults();
     await f.staff(
       'issue',
       { ...quotationInput(weddingId, 2), supersede: false },
@@ -770,6 +984,11 @@ test(
     await f.staff('issue', quotationInput(weddingId, 2));
     await f.waitArtifact(weddingId + ':2');
     const revisedLink = await f.share(weddingId, 2);
+    assert.equal(
+      (await f.publicCall('view', revisedLink.token)).content.standard.rates[0]
+        .price,
+      444400,
+    );
     await page.goto(revisedLink.url);
     await page
       .locator('canvas[width="32"][height="20"]')
@@ -828,7 +1047,7 @@ test(
         portraitPdf,
       );
       await writeFile(
-        join(output, 'shree-three-day-wedding-quotation.pdf'),
+        join(output, 'shree-wedding-quotation-pricing-review.pdf'),
         original,
       );
     }
@@ -1119,13 +1338,29 @@ test(
     assert.equal((await f.current()).data.bookings.length, 0);
 
     const legacy = await f.send(draft);
+    await f.c.estimateCatalog.updateMany(
+      { 'value.kind': 'service' },
+      { $set: { 'value.archived': true } },
+    );
+    await f.send({ type: 'quote.issue', id: legacy, version: 1 }, 'owner', 422);
+    await f.c.estimateCatalog.updateMany(
+      { 'value.kind': 'service' },
+      { $set: { 'value.archived': false } },
+    );
     const legacyDoc = await f.send({
       type: 'quote.issue',
       id: legacy,
       version: 1,
     });
     assert.equal((await f.call('documents/' + legacyDoc)).status, 200);
-    assert.ok(await f.send({ type: 'quote.accept', id: legacy, version: 1 }));
+    assert.ok(
+      await f.send({
+        type: 'quote.accept',
+        clientAccepted: true,
+        id: legacy,
+        version: 1,
+      }),
+    );
   },
 );
 
@@ -1137,6 +1372,8 @@ test('commercial checks separate blocking inconsistencies and reviewable fulfilm
   d.events[1].requirements[0].variant = '10 × 20';
   d.deliverables[4].deliveryMethod = 'Online gallery';
   d.milestones[0].due.anchor = 'booking';
+  assert.ok(!commercialReview(d).some(x => x.message.includes('advance required')));
+  d.milestones[0].due.days = -1;
   d.events[0].start = '';
   d.deliverables[4].specifications.copies = 2;
   const issues = commercialReview(d);
@@ -2770,3 +3007,94 @@ test(
     );
   },
 );
+
+test(
+  'Pre-wedding and custom estimates use approved pages without changing scope and reject missing defaults',
+  { skip: !mongo || !studio || !executable },
+  async (t) => {
+    const f = await local(t);
+    await f.staff('settings', { revision: 0, value: config });
+    for (const title of ['Pre-wedding', 'Custom']) {
+      const scope = portrait();
+      scope.title = title;
+      scope.events[0].name = title;
+      scope.clauses = [];
+      const id = await f.save(scope);
+      const result = await f.staff('preview', quotationInput(id));
+      assert.equal(result.standard.sections.length, 9);
+      assert.equal(result.standard.rates.length, 3);
+      assert.equal(result.pricing.totalPaise, 1250001);
+      assert.equal(result.events[0].requirements.length, 0);
+      assert.deepEqual(
+        result.events[0].crew,
+        scope.events[0].crewRequirements.map(({ label, quantity }) => ({
+          label,
+          quantity,
+        })),
+      );
+      assert.equal(result.outputs.length, scope.deliverables.length);
+      assert.doesNotMatch(JSON.stringify(result.outputs), /4K/);
+    }
+    const id = await f.save(portrait());
+    await f.c.estimateCatalog.updateOne(
+      { 'value.kind': 'proposal' },
+      { $unset: { 'value.proposal.instagram': '' } },
+    );
+    const preview = await f.staff('preview', quotationInput(id));
+    assert.doesNotMatch(
+      preview.previewHtml,
+      /href="[^"]*"[^>]*>Instagram|>YouTube<\//,
+    );
+    await f.staff('issue', quotationInput(id));
+    assert.equal(await f.c.quoteIssues.countDocuments({}), 1);
+  },
+);
+
+test('flexible collections preserve approved timing, partial advances and credit through reversals', opsTest, async t => {
+  const f = await operationsFixture(t);
+  const d = portrait();
+  d.discount = {mode:'fixed', value:100000};
+  d.milestones = [
+    {id:uid(),name:'Booking Advance',mode:'percentage',value:1000,due:{anchor:'booking'}},
+    {id:uid(),name:'Event Completion Payment',mode:'percentage',value:5000,due:{anchor:'event-end'}},
+    {id:uid(),name:'Final Delivery Payment',mode:'percentage',value:4000,due:{anchor:'delivery'}},
+  ];
+  const p = await f.accept(d);
+  const before = await p.preview();
+  assert.equal(before.expectedAdvance,115000);
+  assert.deepEqual(before.milestones.map((m:{amountPaise:number})=>m.amountPaise),[115000,575001,460000]);
+  await p.act({type:'approve',required:115000,reason:'As agreed'});
+  await p.act({type:'collect',paise:50000,date:'2026-12-17',mode:'UPI',reference:'partial',reason:'Bank record'});
+  await p.act({type:'verify',payment:(await p.preview()).advances[0].payment,reason:'Bank confirmed'});
+  const confirm = await p.confirm();
+  await f.staff('operations',confirm,409);
+  const {bookingId:project} = await f.staff('operations',{...confirm,requestId:uid(),action:{...confirm.action,advanceException:'Owner allows balance after booking'}});
+  const booking=(await f.current()).data.bookings[0];
+  const write=async(operation:object, status=200,role='owner')=>{
+    const res=await f.call('billing',{client:booking.clientId,revision:(await f.current()).revision,operation,requestId:uid()},role);
+    assert.equal(res.status,status,await res.text());
+  };
+  const collect=(paise:number)=>write({type:'collect',autoProject:project,paise,date:'2026-12-17',mode:'Cash',reference:uid(),note:'',splits:[]});
+  const ledger=async()=> (await f.call('billing')).json();
+  const timing={type:'timing',project,milestone:d.milestones[0].id,due:'2027-01-15',reason:'Client requested more time'};
+  await write(timing,403,'manager');
+  await write(timing);
+  assert.equal((await p.preview()).milestones[0].date,timing.due);
+  await collect(100000);
+  assert.deepEqual((await ledger()).payments.at(-1).splits.map((s:{paise:number})=>s.paise),[65000,35000]);
+  await write({type:'collect',paise:50000,date:'2026-12-17',mode:'Cash',reference:uid(),note:'',splits:[{project,milestone:d.milestones[2].id,paise:50000}]});
+  await collect(1000001);
+  const paid = await ledger();
+  assert.equal(paid.projects[0].remaining,0);
+  const payment=paid.payments.at(-1);
+  assert.equal(payment.available,50000);
+  const reverse={type:'reverse',payment:payment.id,kind:'Refund',paise:50000,reason:'Refund excess'};
+  await write(reverse);
+  await write(reverse,422);
+  await write({...reverse,kind:'Correction',project,milestone:d.milestones[2].id,paise:2000});
+  assert.equal((await ledger()).projects[0].remaining,2000);
+  await collect(2000);
+  assert.equal((await ledger()).projects[0].paid,1150001);
+  assert.deepEqual((await f.current()).data.bookings[0].milestones,booking.milestones);
+  assert.equal(await f.c.workspaceAudit.countDocuments({action:'billing.timing'}),1);
+});

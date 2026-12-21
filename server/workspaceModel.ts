@@ -29,12 +29,17 @@ export type DeliverableSelection = {
     | 'Highlight Film'
     | 'Full Video'
     | 'Short Video'
+    | 'Wedding Cinematic Film'
+    | 'Raw Data'
     | 'Reels'
     | 'Edited Photos'
     | 'Photo Album'
     | 'Custom';
   quantity?: string;
   duration?: string;
+  resolution?: 'Full HD' | '4K';
+  functionCoverage?: string;
+  specificationsConfirmed?: true;
   photoCount?: string;
   size?: string;
   pages?: string;
@@ -96,19 +101,52 @@ export type Quote = {
   accepted?: number;
   bookingId?: string;
 };
+export const estimatePaymentTriggers = {
+  acceptance: 'On client acceptance',
+  booking: 'On booking confirmation',
+  'event-start': 'When the first event starts',
+  'event-end': 'After completion of all functions',
+  delivery: 'On final delivery',
+} as const;
+export type EstimatePaymentTrigger = keyof typeof estimatePaymentTriggers;
+export type DefaultPaymentTerm = {
+  id: string;
+  name: string;
+  value: number;
+  paymentTrigger: EstimatePaymentTrigger;
+};
+
+export type EstimatePaymentTerm = {
+  paymentTrigger?: EstimatePaymentTrigger;
+  id: string;
+  name: string;
+  mode: 'fixed' | 'percentage' | 'remaining';
+  // Paise for fixed terms, basis points for percentages.
+  value: number;
+};
+export type IssuedPaymentMilestone = {
+  paymentTrigger?: EstimatePaymentTrigger;
+  id: string;
+  label: string;
+  amount: number;
+  percentage?: number;
+};
 export type QuoteVersion = {
+  paymentTerms?: EstimatePaymentTerm[];
   number: number;
   events: Shoot[];
   deliverables: string[];
   deliverableSelections?: DeliverableSelection[];
   price: number;
   extras: number;
+  chargeableExtras?: { label: string; value: number }[];
   discount: number;
   terms: string;
   change: string;
   date: string;
 };
 export type Milestone = {
+  paymentTrigger?: EstimatePaymentTrigger;
   rule?: import('./commitments.js').Rule;
   trigger?: string;
   due?: string;
@@ -232,7 +270,7 @@ export type Expense = {
   vendor: string;
   category: string;
   total: number;
-  transactions: { date: string; amount: number }[];
+  transactions: { date: string; amount: number; voucherId?: string }[];
   date: string;
 };
 export type Settings = {
@@ -261,6 +299,11 @@ export type Settings = {
   }[];
 };
 export type DocumentRecord = {
+  issuedOn?: string;
+  receiptType?: 'AdvanceReceipt' | 'PartialReceipt' | 'FinalReceipt';
+  projectReference?: string;
+  separateBookingConfirmation?: true;
+  paymentSchedule?: IssuedPaymentMilestone[];
   id: string;
   number: string;
   templateVersion?: number;
@@ -270,7 +313,8 @@ export type DocumentRecord = {
     | 'Booking Order Form'
     | 'Final Bill'
     | 'Client Statement'
-    | 'Payment Receipt';
+    | 'Payment Receipt'
+    | 'Expense Voucher';
   financial?: boolean;
   jobId?: string;
   due?: string;
@@ -297,12 +341,19 @@ export type DocumentRecord = {
     method?: string;
   }[];
   note: string;
+  standard?: import('./estimateDefaults.js').Standard & {
+    startOnNewPage?: boolean;
+    formattedTerms?: boolean;
+    quotationLayout?: 1;
+    links: { label: string; href: string }[];
+  };
   terms?: string;
   validUntil?: string;
   estimateId?: string;
   bookingId?: string;
 };
 export type StudioData = {
+  documentSequences?: import('./documentNumbers.js').DocumentSequences;
   finance?: FinancialEvent[];
   clients: Client[];
   leads: Lead[];

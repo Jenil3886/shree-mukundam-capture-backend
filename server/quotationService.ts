@@ -1,3 +1,7 @@
+import { claimNumber, nextSeriesNumber, prepareDocumentSequences } from './documentNumbers.js';
+import { documentDay, documentFilename } from './documentNames.js';
+import { readFile } from 'node:fs/promises';
+import { requireDefaults } from './estimateDefaults.js';
 import { commercialReview, checkContacts } from './commercialReview.js';
 import {
   createHmac,
@@ -190,6 +194,11 @@ export function quotationService(
   mongo: MongoClient,
   runtime: QuotationRuntime,
 ) {
+  const snapshotLogo = async () =>
+    runtime.logoPath
+      ? 'data:image/png;base64,' +
+        (await readFile(runtime.logoPath)).toString('base64')
+      : undefined;
   const now = () => runtime.now?.() ?? new Date();
   const transaction = <T>(fn: (session: ClientSession) => Promise<T>) =>
     mongo.withSession((session) => session.withTransaction(() => fn(session)));
@@ -260,7 +269,7 @@ export function quotationService(
     if (!(await settings()).value.managerIssue) denied();
   }
   async function record(
-    issue: Pick<Issue, '_id' | 'quoteId'>,
+    issue: Pick<Issue, '_id' | 'quoteId'> & Partial<Pick<Issue, 'content'>>,
     type: string,
     actor: string,
     session: ClientSession,
@@ -285,6 +294,7 @@ export function quotationService(
         actor,
         category: 'business',
         action: 'quotation.' + type,
+        documentNumber: issue.content?.number,
         target: issue.quoteId,
         operationId,
         timestamp,
@@ -361,7 +371,12 @@ export function quotationService(
       let expected = artifact.expectedChecksum;
       if (!stored) {
         if (
-          artifact.templateVersion !== templateVersion ||
+          (artifact.templateVersion !== templateVersion &&
+            artifact.templateVersion !== 'shree-editorial-5' &&
+            artifact.templateVersion !== 'shree-editorial-6' &&
+            artifact.templateVersion !== 'shree-editorial-7' &&
+            artifact.templateVersion !== 'shree-editorial-8') ||
+          artifact.templateVersion !== issue.content.templateVersion ||
           runtime.renderer.version !== artifact.rendererVersion
         )
           throw new Error('The pinned renderer is unavailable.');
@@ -441,12 +456,14 @@ export function quotationService(
     return {
       checks: commercialReview(source.estimate),
       ...prepareQuotation(
-        source,
+        { ...source, number: source.number || 'Draft' },
         input,
         (await settings()).value,
         runtime.origin,
         now(),
         runtime.renderer.version,
+        await requireDefaults(c),
+        await snapshotLogo(),
       ),
     };
   }
@@ -508,13 +525,24 @@ export function quotationService(
         );
         if (blockers.length)
           error(422, blockers.map((x) => x.field + ' ' + x.message).join(' '));
+        const issuedOn = now();
+        const existingNumber = quote.number || source.number;
+        await prepareDocumentSequences(c, workspace.data, session);
+        const number = existingNumber || nextSeriesNumber(workspace.data, 'estimate');
+        if (!existingNumber)
+          await claimNumber(c, session, 'estimate', number, 'estimate:' + quote.id, documentDay(issuedOn));
+        quote.number = number;
+        if (!source.number)
+          await c.estimateVersions.updateOne({ _id: key }, { $set: { number } }, { session });
         const content = prepareQuotation(
-          source,
+          { ...source, number },
           input,
           config?.value ?? defaultConfiguration,
           runtime.origin,
-          now(),
+          issuedOn,
           runtime.renderer.version,
+          await requireDefaults(c, session),
+          await snapshotLogo(),
         );
         if (control.active) {
           if (!input.supersede)
@@ -540,7 +568,13 @@ export function quotationService(
         }
         await c.workspaceData.updateOne(
           { _id: 'studio', revision: workspace.revision },
-          { $inc: { revision: 1 } },
+          {
+            $inc: { revision: 1 },
+            $set: {
+              'data.quotes': workspace.data.quotes,
+              ...(workspace.data.documentSequences && { 'data.documentSequences': workspace.data.documentSequences }),
+            },
+          },
           { session },
         );
         const checksumValue = checksum(canonical(content));
@@ -649,10 +683,16 @@ export function quotationService(
       error(404, 'Issued quotation not found.')
     );
   }
+  function filename(content: Issue['content']) {
+    return documentFilename({
+      type: 'Quotation', number: content.number, revision: content.revision,
+      date: documentDay(new Date(content.issuedAt)), name: content.client.name,
+    });
+  }
   async function archive(actor: Actor, quoteId: string, version: number) {
     await allowed(actor);
     const doc = await issueFor(issueKey(quoteId, version));
-    return { ...(await pdf(doc._id)), number: doc.content.number, version };
+    return { ...(await pdf(doc._id)), number: doc.content.number, version, filename: filename(doc.content) };
   }
   async function states() {
     const controls = await c.quoteControls
@@ -705,6 +745,7 @@ export function quotationService(
         const artifact = artifacts.find((row) => row._id === doc._id) ?? null;
         return {
           version: doc.version,
+          number: doc.content.number,
           checksum: doc.checksum,
           state: lifecycle(doc, artifact, now()),
           artifact: artifact?.state,
@@ -961,6 +1002,7 @@ export function quotationService(
       ...(bookingStatus && { bookingStatus }),
       ...(result.download && {
         content: result.doc.content,
+        filename: filename(result.doc.content),
         checksum: result.doc.checksum,
       }),
     };
@@ -974,6 +1016,7 @@ export function quotationService(
       return error(403, 'This link cannot download the quotation.');
     return {
       ...artifact,
+      filename: filename(result.doc.content),
       number: result.doc.content.number,
       version: result.doc.version,
     };

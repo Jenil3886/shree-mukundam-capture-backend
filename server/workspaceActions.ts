@@ -2,49 +2,33 @@ import {
   dateLabel,
   netReceived,
   onMilestone,
-  quoteTotal,
   today,
   toPaise,
   uid,
   type Booking,
   type DocumentRecord,
+  type IssuedPaymentMilestone,
+  type QuoteVersion,
   type Payment,
   type Quote,
   type StudioData,
 } from './workspaceModel.js';
 
-export function nextDocumentNumber(
-  data: StudioData,
-  kind: DocumentRecord['kind'],
-) {
-  const field = {
-    'Estimate / Quotation': 'estimatePrefix',
-    'Booking Order Form': 'orderPrefix',
-    'Final Bill': 'billPrefix',
-    'Client Statement': 'billPrefix',
-    'Payment Receipt': 'receiptPrefix',
-  } as const;
-  const prefix =
-    kind === 'Client Statement' ? 'STMT-' : data.settings[field[kind]];
-  const used = new Set([
-    ...data.documents.map((doc) => doc.number),
-    ...data.quotes.map((quote) => quote.number),
-  ]);
-  let sequence = data.documents.filter((doc) => doc.kind === kind).length + 1;
-  let number = prefix + String(sequence).padStart(3, '0');
-  while (used.has(number)) {
-    sequence += 1;
-    number = prefix + String(sequence).padStart(3, '0');
-  }
-  return number;
-}
+import { nextDocumentNumber } from './documentNumbers.js';
+import { documentDay } from './documentNames.js';
 
 export function issue(
   data: StudioData,
   doc: Omit<DocumentRecord, 'id' | 'number' | 'studio'>,
   number = nextDocumentNumber(data, doc.kind),
 ) {
+  const booking = doc.bookingId && data.bookings.find((item) => item.id === doc.bookingId);
+  const quote = doc.estimateId && data.quotes.find((item) => item.id === doc.estimateId);
+  const projectReference = (booking && data.documents.find((item) => item.id === booking.orderId)?.number) ||
+    (quote && quote.number) || undefined;
   return structuredClone({
+    ...(projectReference && projectReference !== number && { projectReference }),
+    issuedOn: documentDay(),
     ...doc,
     id: uid(),
     number,
@@ -57,34 +41,18 @@ export function acceptQuote(
   data: StudioData,
   quote: Quote,
   versionNumber: number,
-  labels?: string[],
+  issuedEstimate: DocumentRecord,
+  milestones: IssuedPaymentMilestone[],
+  selections: QuoteVersion['deliverableSelections'],
 ) {
-  if (quote.bookingId) return null;
-  const v = quote.versions.find((item) => item.number === versionNumber);
-  const client = data.clients.find((c) => c.id === quote.clientId);
-  if (!v || !client) return null;
-  const total = quoteTotal(v);
+  const { client, total, events, deliverables, standard, terms } = issuedEstimate;
   const id = uid();
-  const advance = Math.min(10000, total);
-  const event = Math.min(40000, total - advance);
-  const albumIncluded = v.deliverables.some((item) => /album/i.test(item));
-  const milestones = [
-    { id: 'advance', label: labels?.[0] ?? 'Booking Advance', amount: advance },
-    { id: 'event', label: labels?.[1] ?? 'Event Instalment', amount: event },
-    {
-      id: 'delivery',
-      label:
-        labels?.[2] ??
-        (albumIncluded ? 'Album Delivery Instalment' : 'Final Instalment'),
-      amount: (toPaise(total) - toPaise(advance) - toPaise(event)) / 100,
-    },
-  ].filter((m) => m.amount > 0);
   const order = issue(data, {
     kind: 'Booking Order Form',
     client,
     date: today(),
-    events: v.events,
-    deliverables: v.deliverables,
+    events,
+    deliverables,
     total,
     received: 0,
     rows: milestones.map((m) => ({
@@ -92,8 +60,17 @@ export function acceptQuote(
       value: 0,
       agreed: m.amount,
     })),
-    note: `Accepted estimate version V${v.number}`,
-    terms: v.terms,
+    note: `Accepted estimate version V${versionNumber}`,
+    terms: standard
+      ? [
+          terms,
+          ...standard.sections
+            .slice(0, -2)
+            .map((s) => s.heading + '\n' + s.text),
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : terms,
     bookingId: id,
     estimateId: quote.id,
   });
@@ -101,20 +78,20 @@ export function acceptQuote(
     id,
     clientId: quote.clientId,
     estimateId: quote.id,
-    version: v.number,
+    version: versionNumber,
     total,
-    events: structuredClone(v.events),
-    deliverables: v.deliverables.map((name, index) => ({
-      id: v.deliverableSelections?.[index]?.id ?? uid(),
+    events: structuredClone(events),
+    deliverables: deliverables.map((name, index) => ({
+      id: selections?.[index]?.id ?? uid(),
       name,
       owner: '',
       due: '',
       selected: 0,
       stage: 'In editing',
     })),
-    milestones,
+    milestones: structuredClone(milestones),
     status: 'Confirmed',
-    activity: [`Accepted version V${v.number} on ${dateLabel(today())}`],
+    activity: [`Accepted version V${versionNumber} on ${dateLabel(today())}`],
     orderId: order.id,
     date: today(),
   };
@@ -125,7 +102,7 @@ export function acceptQuote(
       bookings: [...data.bookings, booking],
       documents: [...data.documents, order],
       quotes: data.quotes.map((q) =>
-        q.id === quote.id ? { ...q, accepted: v.number, bookingId: id } : q,
+        q.id === quote.id ? { ...q, accepted: versionNumber, bookingId: id } : q,
       ),
     },
   };
@@ -150,6 +127,12 @@ export function recordPayment(
     return null;
   const receipt = issue(data, {
     kind: 'Payment Receipt',
+    ...(input.kind === 'Payment' && {
+      receiptType: toPaise(netReceived(data, booking.id)) + toPaise(input.amount) >= toPaise(booking.total)
+        ? 'FinalReceipt' as const
+        : m.paymentTrigger === 'booking' || m.paymentTrigger === 'acceptance'
+          ? 'AdvanceReceipt' as const : 'PartialReceipt' as const,
+    }),
     client,
     date: input.date,
     events: booking.events,

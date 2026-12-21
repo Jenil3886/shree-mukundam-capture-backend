@@ -107,7 +107,7 @@ export async function createApp({
       db.client,
       quotationRuntime,
     );
-    const staff = staffQuotationRoutes(quotations);
+    const staff = staffQuotationRoutes(quotations, quotationRuntime);
     if (process.env.NODE_ENV !== 'production')
       staff.use(
         '/operations',

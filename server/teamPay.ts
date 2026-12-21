@@ -1,3 +1,5 @@
+import { claimNumber, nextSeriesNumber, prepareDocumentSequences, teamDocumentSeries } from './documentNumbers.js';
+import { documentDay, teamDocumentFilename } from './documentNames.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import type { MongoClient, ClientSession } from 'mongodb';
@@ -45,6 +47,7 @@ const kinds = [
   'Member statement',
   'Settlement summary',
   'Payment acknowledgement',
+  'Salary slip',
 ] as const;
 const key = z.uuid(),
   text = z.string().trim().min(1).max(300),
@@ -136,6 +139,7 @@ const operations = z.discriminatedUnion('type', [
     type: z.literal('issue'),
     kind: z.enum(kinds),
     source: key.optional(),
+    month: z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/).optional(),
   }),
 ]);
 const request = z.strictObject({
@@ -162,6 +166,9 @@ type Snapshot = {
 type Paper = {
   number: string;
   title: string;
+  issuedOn?: string;
+  period?: string;
+  references?: string[];
   studio: Pick<Settings, 'name' | 'address' | 'email' | 'contacts'>;
   member: string;
   phone: string;
@@ -440,6 +447,7 @@ async function save(c: StudioCollections, session: ClientSession, e: Entry) {
         timestamp: new Date(e.at),
         target: e._id,
         operationId: e._id,
+        documentNumber: e.paper?.number,
         result: 'success',
       },
       { session },
@@ -734,6 +742,12 @@ function processEntry(e: Entry, state: State) {
   } else if (op.type === 'issue') {
     if (op.kind === 'Payment acknowledgement') transfer(must(op.source));
     else if (op.source) fail('Unexpected transfer.');
+    if (op.kind === 'Salary slip') {
+      if (member.basis !== 'Fixed salary' || !op.month || op.month > documentDay().slice(0, 7))
+        fail('Choose a current or past salary period for a fixed-salary team member.');
+      if (!payments.some((payment) => payment.date.startsWith(op.month!) && payment.net > 0))
+        fail('Record a payment for this salary period before issuing a slip.');
+    } else if (op.month) fail('A salary period is only used on salary slips.');
   } else if ('assignment' in op) {
     const r = row(op.assignment);
     if (op.type === 'terms' || op.type === 'exclude') {
@@ -834,7 +848,8 @@ function processEntry(e: Entry, state: State) {
     const after = calculate(work, [...events, e]);
     const own = after.rows.filter((x) => x.member === e.member);
     const paid = after.payments.filter((p) => p.member === e.member);
-    const studio = must(state.w).data.settings;
+    const studioData = must(state.w).data;
+    const studio = studioData.settings;
     const { name, email, address, contacts } = studio;
     const title =
       op.type === 'issue'
@@ -844,9 +859,16 @@ function processEntry(e: Entry, state: State) {
           : op.type === 'reverse'
             ? op.kind
             : 'Advance allocation';
+    const period = op.type === 'issue' && op.kind === 'Salary slip' ? op.month : undefined;
+    const periodPayments = period ? paid.filter((payment) => payment.date.startsWith(period)) : [];
     const lines: Paper['rows'] = [];
+    const references = new Set<string>();
     const label = (id: string) => {
       const r = row(id);
+      const bookingId = r.snapshot?.bookingId || (r.kind === 'booking' ? r.projectId : undefined);
+      const order = studioData.bookings.find((booking) => booking.id === bookingId)?.orderId;
+      const reference = studioData.documents.find((doc) => doc.id === order)?.number;
+      if (reference) references.add(reference);
       return [
         r.snapshot?.project || r.project,
         r.snapshot?.label || r.label,
@@ -860,7 +882,12 @@ function processEntry(e: Entry, state: State) {
         : op.type === 'issue' && op.source
           ? transfer(op.source)
           : undefined;
-    if (source) {
+    if (period) {
+      lines.push(...periodPayments.map((payment) => ({
+        label: [payment.number, payment.date, payment.mode].filter(Boolean).join(' · '),
+        amount: payment.net,
+      })));
+    } else if (source) {
       lines.push(
         ...source.lines.map((l) => ({
           label: label(l.assignment),
@@ -924,7 +951,10 @@ function processEntry(e: Entry, state: State) {
     }
     e.paper = {
       title,
-      number: 'TM-' + String(e.seq).padStart(6, '0'),
+      number: '', // Set only when the entry and its sequence are committed.
+      issuedOn: documentDay(new Date(e.at)),
+      ...(period && { period }),
+      ...(references.size && { references: [...references] }),
       studio: { name, email, address, contacts },
       member: member.name,
       phone: member.phone,
@@ -939,7 +969,7 @@ function processEntry(e: Entry, state: State) {
             .join(' · ')
         : '',
       rows: lines,
-      amount: source?.amount,
+      amount: period ? total(periodPayments.map((payment) => payment.net)) : source?.amount,
       paid: total(paid.map((p) => p.net)),
       credit: total(paid.map((p) => p.available)),
       approved: total(own.map((r) => r.approved)),
@@ -959,16 +989,13 @@ export function teamPayRoutes(c: StudioCollections, client: MongoClient) {
     res.json(data);
   });
   router.get('/:id', async (req, res) => {
-    res.json(
-      must(
-        (
-          await c.teamLedger.findOne(
-            { _id: req.params.id },
-            { projection: { paper: 1 } },
-          )
-        )?.paper,
-      ),
+    const entry = await c.teamLedger.findOne(
+      { _id: req.params.id },
+      { projection: { paper: 1, at: 1 } },
     );
+    const paper = must(entry?.paper);
+    const filename = teamDocumentFilename(paper, entry?.at);
+    res.json({ ...paper, pdfFilename: filename });
   });
   router.post('/', async (req, res) => {
     const parsed = request.safeParse(req.body);
@@ -1021,7 +1048,20 @@ export function teamPayRoutes(c: StudioCollections, client: MongoClient) {
           op: operation,
           seq: (must(w).teamRevision || 0) + 1,
         };
-        processEntry(entry, await read(c, s));
+        const state = await read(c, s);
+        processEntry(entry, state);
+        if (entry.paper) {
+          const data = must(state.w).data;
+          const series = teamDocumentSeries(entry.paper.title);
+          await prepareDocumentSequences(c, data, s);
+          entry.paper.number = nextSeriesNumber(data, series);
+          await claimNumber(c, s, series, entry.paper.number, 'team:' + entry._id, entry.paper.issuedOn!);
+          await c.workspaceData.updateOne(
+            { _id: 'studio' },
+            { $set: { 'data.documentSequences': data.documentSequences }, $inc: { revision: 1 } },
+            { session: s },
+          );
+        }
         await save(c, s, entry);
         return { id: requestId, document: Boolean(entry.paper) };
       }),

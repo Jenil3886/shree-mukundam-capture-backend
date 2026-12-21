@@ -1,10 +1,12 @@
+import { validDefaultPaymentTerms } from './estimatePayments.js';
+import { approvedRateCard, previousStarterLabel } from './approvedRateCard.js';
+import { estimateDefaults, standardTopics } from './estimateDefaults.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Db, type MongoClient } from 'mongodb';
 import { z } from 'zod';
 import type { StudioCollections } from './database.js';
 import { blankWorkspace, WorkspaceError } from './workspaceCommands.js';
-import { nextDocumentNumber } from './workspaceActions.js';
 import type { Client, Quote } from './workspaceModel.js';
 import {
   catalogSchema,
@@ -43,6 +45,7 @@ type CatalogRevision = {
   revision: number;
   head: boolean;
   value: Catalog;
+  serviceKey?: string;
 };
 type Receipt = {
   _id: string;
@@ -80,7 +83,22 @@ export function estimationCollections(db: Db) {
     }>('estimateCostPlans'),
   };
 }
+function serviceKey(value: Pick<Catalog, 'name' | 'category'>) {
+  return JSON.stringify(
+    [value.category || 'Other services', value.name].map((text) =>
+      text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase(),
+    ),
+  );
+}
 export async function ensureEstimationIndexes(c: StudioCollections) {
+  await c.estimateCatalog.createIndex(
+    { serviceKey: 1 },
+    {
+      unique: true,
+      partialFilterExpression: { head: true, serviceKey: { $type: 'string' } },
+    },
+  );
+
   if (!structuredEnabled()) return;
   await Promise.all([
     c.estimateVersions.createIndex(
@@ -220,11 +238,20 @@ export function structuredEstimateRoutes(
       throw new WorkspaceError(403, 'Estimate access is required.');
     next();
   });
+  router.get('/defaults', async (_req, res) => {
+    res.json({ topics: standardTopics, ...(await estimateDefaults(c)) });
+  });
   router.get('/status', (_req, res) =>
     res.json({ enabled: structuredEnabled() }),
   );
   router.use((req, _res, next) => {
-    if (req.method !== 'GET' && !structuredEnabled())
+    if (
+      req.method !== 'GET' &&
+      req.path !== '/defaults' &&
+      req.path !== '/defaults/rate-card' &&
+      req.path !== '/defaults/rate-card/prices' &&
+      !structuredEnabled()
+    )
       notFound('Structured authoring is unavailable.');
     next();
   });
@@ -267,6 +294,8 @@ export function structuredEstimateRoutes(
           _id: body.requestId,
         });
         if (found) return replay(found);
+        if (error.keyPattern?.serviceKey)
+          conflict('A service with this name and category already exists.');
         conflict('Another change was saved. Refresh before retrying.');
       }
       throw error;
@@ -277,6 +306,202 @@ export function structuredEstimateRoutes(
     owner(res.locals.workspaceActor);
     next();
   };
+  async function requireRateReview(session: import('mongodb').ClientSession) {
+    const standard = await estimateCatalog.findOne(
+      {
+        head: true,
+        'value.kind': 'proposal',
+        'value.preset': 'Studio default',
+        'value.archived': false,
+      },
+      { session },
+    );
+    if (!standard || standard.value.kind !== 'proposal') return;
+    // Advance the catalogue revision so an approval made in another tab cannot cover changed rates.
+    await estimateCatalog.updateOne(
+      { _id: standard._id },
+      { $set: { head: false } },
+      { session },
+    );
+    const revision = standard.revision + 1;
+    await estimateCatalog.insertOne(
+      {
+        ...standard,
+        _id: standard.id + ':' + revision,
+        revision,
+        value: { ...standard.value, approvedStandard: false },
+      },
+      { session },
+    );
+  }
+  async function starterEntries(session?: import('mongodb').ClientSession) {
+    const existing = await estimateCatalog
+      .find({ head: true, 'value.kind': 'service' }, { session })
+      .toArray();
+    const keys = new Set(existing.map(({ value }) => serviceKey(value)));
+    const ids = new Set(existing.map((row) => row.id));
+    return approvedRateCard.filter(
+      (row, index) =>
+        !ids.has(row.id) &&
+        !keys.has(serviceKey(row.value)) &&
+        !keys.has(serviceKey(previousStarterLabel(index, row.value.name))),
+    );
+  }
+  router.get('/defaults/rate-card', actor, async (req, res) => {
+    res.json({
+      items:
+        req.query.reference === '1' ? approvedRateCard : await starterEntries(),
+    });
+  });
+  router.post('/defaults/rate-card', actor, async (req, res) => {
+    const body = parse(
+      request.extend({
+        publish: z.boolean().default(false),
+        initialize: z.boolean().default(false),
+      }),
+      req.body,
+    );
+    const author: Author = res.locals.workspaceActor;
+    res.json(
+      await write('catalog.rateCard', body, author, async (session) => {
+        if (
+          body.initialize &&
+          (await estimateCatalog.findOne(
+            { 'value.kind': 'service' },
+            { session, projection: { _id: 1 } },
+          ))
+        )
+          return { id: 'standard-rate-card', version: 0 };
+        const entries = (await starterEntries(session)).map((row) => ({
+          ...row,
+          serviceKey: serviceKey(row.value),
+          value: {
+            ...row.value,
+            includeByDefault: body.initialize || body.publish,
+          } as Catalog,
+        }));
+        if (entries.length) {
+          await estimateCatalog.insertMany(entries, { session });
+          if (body.initialize || body.publish) await requireRateReview(session);
+          await c.workspaceAudit.insertOne(
+            {
+              actor: author.email,
+              category: 'business',
+              action: 'structuredEstimate.rateCardImported',
+              operationId: body.requestId,
+              target: 'standard-rate-card',
+              timestamp: new Date(),
+              result: 'success',
+            },
+            { session },
+          );
+        }
+        return { id: 'standard-rate-card', version: entries.length };
+      }),
+    );
+  });
+  const ratePrice = z.strictObject({
+    unitPaise: z.int().min(0).max(maxPaise),
+    onRequest: z.boolean(),
+  });
+  router.post('/defaults/rate-card/prices', actor, async (req, res) => {
+    const body = parse(
+      request.extend({
+        changes: z
+          .array(
+            z.strictObject({
+              id,
+              revision: z.int().positive(),
+              included: z.boolean(),
+              base: ratePrice,
+              variants: z.array(ratePrice.extend({ id })).max(30),
+            }),
+          )
+          .min(1)
+          .max(200),
+      }),
+      req.body,
+    );
+    unique(
+      body.changes.map((row) => row.id),
+      'service IDs',
+    );
+    const author: Author = res.locals.workspaceActor;
+    res.json(
+      await write('catalog.ratePrices', body, author, async (session) => {
+        let affectsStandard = false;
+        for (const row of body.changes) {
+          const current = await estimateCatalog.findOne(
+            { head: true, id: row.id },
+            { session },
+          );
+          if (
+            !current ||
+            current.value.kind !== 'service' ||
+            current.value.archived ||
+            current.revision !== row.revision
+          )
+            throw new WorkspaceError(
+              409,
+              'A service changed. Refresh the rate card and try again.',
+            );
+          const service = current.value;
+          if (
+            row.variants.length !== service.variants.length ||
+            row.variants.some(
+              (variant, index) => variant.id !== service.variants[index]?.id,
+            )
+          )
+            invalid('The service options changed.');
+          const prices = row.variants.length ? row.variants : [row.base];
+          if (
+            [row.base, ...row.variants].some(
+              (price) => price.onRequest && price.unitPaise > 0,
+            ) ||
+            (row.included &&
+              prices.some((price) => !price.onRequest && price.unitPaise <= 0))
+          )
+            invalid(
+              'Enter a positive price or choose Price on request for every included service.',
+            );
+          const value = {
+            ...service,
+            ...row.base,
+            includeByDefault: row.included,
+            variants: service.variants.map((variant, index) => ({
+              ...variant,
+              ...row.variants[index],
+            })),
+          };
+          const revision = current.revision + 1;
+          await estimateCatalog.updateOne(
+            { _id: current._id },
+            { $set: { head: false } },
+            { session },
+          );
+          await estimateCatalog.insertOne(
+            { ...current, _id: current.id + ':' + revision, revision, value },
+            { session },
+          );
+          affectsStandard ||= row.included || !!service.includeByDefault;
+        }
+        if (affectsStandard) await requireRateReview(session);
+        await c.workspaceAudit.insertOne(
+          {
+            actor: author.email,
+            category: 'business',
+            action: 'structuredEstimate.rateCardUpdated',
+            operationId: body.requestId,
+            target: 'standard-rate-card',
+            timestamp: new Date(),
+            result: 'success',
+          },
+          { session },
+        );
+        return { id: 'standard-rate-card', version: body.changes.length };
+      }),
+    );
+  });
   router.post('/draft', async (req, res) => {
     const { owner, scope, previous, revision, snapshot } = parse(
       draftWrite,
@@ -352,7 +577,7 @@ export function structuredEstimateRoutes(
     ]);
     res.json({
       items,
-      ...(authoring && { enabled: true }),
+      ...(authoring && { enabled: true, defaults: await estimateDefaults(c) }),
       ...(recovery && { recovery: draftView(record) }),
     });
   });
@@ -362,10 +587,36 @@ export function structuredEstimateRoutes(
     });
     res.json({ reference: cost?.reference ?? '' });
   });
-  router.post('/catalog', actor, async (req, res) => {
+  router.post(['/catalog', '/defaults'], actor, async (req, res) => {
     const body = parse(catalogWrite, req.body);
     const author: Author = res.locals.workspaceActor;
     const item = body.value;
+    // Document defaults are available to owners even in a legacy-only workspace.
+    if (
+      req.path === '/defaults' &&
+      (body.costReference !== undefined ||
+        !(
+          item.kind === 'service' ||
+          (item.kind === 'proposal' && item.preset === 'Studio default')
+        ))
+    )
+      invalid('Only document defaults can be saved here.');
+    if (item.kind === 'proposal' && item.paymentTerms?.length && !validDefaultPaymentTerms(item.paymentTerms))
+      invalid('Default payment milestones must total 100% and have unique IDs.');
+    if (item.kind === 'proposal' && item.approvedStandard) {
+      if (!validDefaultPaymentTerms(item.paymentTerms))
+        invalid('Configure default payment milestones with triggers that total 100% before approval.');
+      if (
+        item.preset !== 'Studio default' ||
+        standardTopics.some(
+          (heading) =>
+            !item.proposal.sections.some(
+              (s) => s.enabled && s.heading === heading && s.text.trim(),
+            ),
+        )
+      )
+        invalid('Complete all required standard sections before approval.');
+    }
     if ('variants' in item) {
       unique(
         item.variants.map((v) => v.id),
@@ -427,11 +678,46 @@ export function structuredEstimateRoutes(
           ))
         )
           conflict('Edit or archive the existing studio default first.');
+        if (item.kind === 'proposal' && item.paymentTerms?.length && !validDefaultPaymentTerms(item.paymentTerms))
+      invalid('Default payment milestones must total 100% and have unique IDs.');
+    if (item.kind === 'proposal' && item.approvedStandard) {
+          const readiness = await estimateDefaults(c, session);
+          if (
+            !readiness.requirements.find(
+              (requirement) => requirement.id === 'rate-card',
+            )?.complete
+          )
+            invalid('Review at least one included rate before approving.');
+        }
         if (body.id && !current) notFound('Catalogue record not found.');
         if (current && current.value.kind !== item.kind)
           invalid('Catalogue type cannot change.');
         if ((current?.revision ?? 0) !== body.revision)
           conflict('This catalogue record has changed.');
+        const uniqueService =
+          item.kind === 'service' && !item.archived
+            ? serviceKey(item)
+            : undefined;
+        if (
+          uniqueService &&
+          (!current ||
+            current.value.archived ||
+            serviceKey(current.value) !== uniqueService)
+        ) {
+          const others = await estimateCatalog
+            .find(
+              {
+                head: true,
+                id: { $ne: key },
+                'value.kind': 'service',
+                'value.archived': false,
+              },
+              { session },
+            )
+            .toArray();
+          if (others.some((row) => serviceKey(row.value) === uniqueService))
+            conflict('A service with this name and category already exists.');
+        }
         const revision = body.revision + 1;
         if (current)
           await estimateCatalog.updateOne(
@@ -446,9 +732,18 @@ export function structuredEstimateRoutes(
             revision,
             head: true,
             value: item,
+            ...(uniqueService && { serviceKey: uniqueService }),
           },
           { session },
         );
+        if (
+          item.kind === 'service' &&
+          ((!item.archived && item.includeByDefault) ||
+            (current?.value.kind === 'service' &&
+              !current.value.archived &&
+              current.value.includeByDefault))
+        )
+          await requireRateReview(session);
         if (body.costReference !== undefined && item.kind === 'service')
           await estimateCostPlans.updateOne(
             { _id: 'catalog:' + key },
@@ -531,9 +826,17 @@ export function structuredEstimateRoutes(
     if (!estimate.events.length) invalid('Add at least one event.');
     if (body.revision && !estimate.change)
       invalid('Explain what changed in this revision.');
-    const totals = validateScope(estimate);
     res.json(
       await write('version', body, author, async (session) => {
+        if (!body.id && !estimate.milestones.length) {
+          const { approvedPaymentTerms } = await estimateDefaults(c, session);
+          if (approvedPaymentTerms)
+            estimate.milestones = approvedPaymentTerms.map(term => ({
+              id: randomUUID(), name: term.name, mode: 'percentage',
+              value: term.value, due: { anchor: term.paymentTrigger },
+            }));
+        }
+        const totals = validateScope(estimate);
         if (body.draft) {
           const recoveryKey = draftKey(
             author,
@@ -748,15 +1051,14 @@ export function structuredEstimateRoutes(
         const version = body.revision + 1;
         const client: Client = { id: clientId, ...body.client };
         const savedAt = new Date();
-        const number =
-          quote?.number ?? nextDocumentNumber(data, 'Estimate / Quotation');
+        const number = quote?.number ?? '';
         const summary: Quote = {
           id: key,
           clientId,
           versions: [],
           format: 'structured',
           structuredVersion: version,
-          number,
+          ...(number && { number }),
           structuredSummary: {
             title: estimate.title,
             clientName: client.name,

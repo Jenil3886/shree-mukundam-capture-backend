@@ -24,6 +24,7 @@ export const draft = {
     events: [event],
     deliverables: ['Highlight Film'],
     price: 35000,
+    paymentTerms: [{ id: 'delivery', name: 'On final delivery', paymentTrigger: 'delivery', mode: 'remaining', value: 0 }],
     extras: 2500,
     discount: 2500,
     terms: '',
@@ -86,7 +87,7 @@ export async function fixture(
       createdAt: new Date(),
     });
   }
-  const app = await createApp({
+  const buildApp = async () => createApp({
     db,
     quotationRuntime: await quotation?.(origin),
     auth: {
@@ -100,8 +101,24 @@ export async function fixture(
       hostedFrontends: { studio, portfolio: portfolio ?? studio + '/unused' },
     }),
   });
-  server.on('request', app);
-  server.once('close', () => app.emit('shutdown'));
+  async function attach() {
+    const app = await buildApp();
+    server.on('request', app);
+    server.once('close', () => {
+      server.off('request', app);
+      app.emit('shutdown');
+    });
+  }
+  await attach();
+  async function restart() {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    await attach();
+    server.listen(addr.port, '127.0.0.1');
+    await once(server, 'listening');
+  }
   const cookies = new Map<string, string>();
   async function call(path: string, body?: object, role = 'owner') {
     const request = (endpoint: string, json?: object) =>
@@ -140,5 +157,5 @@ export async function fixture(
     assert.equal(r.status, status, JSON.stringify(body).slice(0, 400));
     return body.result?.id;
   }
-  return { db, c, call, send, current, origin, password, members };
+  return { db, c, call, send, current, origin, password, members, restart };
 }

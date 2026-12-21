@@ -1,3 +1,4 @@
+import { claimNewDocuments, prepareDocumentSequences } from './documentNumbers.js';
 import { approvals, binding } from './reconciliation.js';
 import { Router } from 'express';
 import { randomUUID as uid } from 'node:crypto';
@@ -16,7 +17,7 @@ import {
   localTime,
   type Reservation,
 } from './equipment.js';
-import { post } from './billing.js';
+import { post, report, allocateInOrder } from './billing.js';
 import { issue } from './workspaceActions.js';
 import {
   toPaise,
@@ -303,6 +304,8 @@ export async function bookingOperations(
             : await c.workspaceData.findOne({ _id: 'studio' }, opt),
         );
         const d = ws.data;
+        if (writing) await prepareDocumentSequences(c, d, session);
+        const beforeDocuments = { ...d, documents: [...d.documents] };
         const doc = must(await c.quoteIssues.findOne({ _id: key }, opt)),
           proof = must(await c.quoteEvidence.findOne({ _id: quoteId }, opt)),
           control = must(await c.quoteControls.findOne({ _id: quoteId }, opt)),
@@ -490,6 +493,25 @@ export async function bookingOperations(
         });
         const paid = advances.reduce((n, x) => n + (x.verified ? x.net : 0), 0);
         const total = totals.totalPaise;
+        const expectedAdvance = q.milestones.reduce((sum, m, i) => {
+          const rule = estimate.milestones[i].due;
+          return (rule.anchor === 'acceptance' || rule.anchor === 'booking') &&
+            (rule.days ?? 0) <= 0
+            ? sum + m.amountPaise
+            : sum;
+        }, 0);
+        const hasBookingAdvance = estimate.milestones.some(
+          ({ due }, index) =>
+            due.anchor === 'booking' &&
+            (due.days ?? 0) <= 0 &&
+            q.milestones[index].amountPaise > 0,
+        );
+        const requiredAdvance =
+          state.required === undefined
+            ? undefined
+            : hasBookingAdvance
+              ? expectedAdvance
+              : state.required;
         const unverified = advances.some((x) => !x.verified && x.net);
         const fingerprint = checksum(
           canonical({
@@ -507,7 +529,7 @@ export async function bookingOperations(
           booking?.status ??
           (state.required === undefined
             ? 'Accepted quotation'
-            : paid < state.required
+            : paid < requiredAdvance!
               ? 'Awaiting advance'
               : pending.length || unverified || !schedule
                 ? 'Awaiting operational review'
@@ -559,7 +581,8 @@ export async function bookingOperations(
             version,
             bookingId: booking?.id,
             paid,
-            required: state.required,
+            expectedAdvance,
+            required: requiredAdvance,
             advance: state.advance,
             received: booking
               ? toPaise(netReceived(d, booking.id))
@@ -592,16 +615,25 @@ export async function bookingOperations(
               const allocated = row
                 ? toPaise(onMilestone(d, booking!.id, row.id))
                 : 0;
+              const effectiveDate =
+                row &&
+                (d.finance?.findLast(
+                  (e) =>
+                    e.type === 'timing' &&
+                    e.project === booking?.id &&
+                    e.source === row.id,
+                )?.due ??
+                  row.due);
               return {
                 ...m,
                 id: estimate.milestones[i].id,
                 allocated,
-                date: row?.due,
+                date: effectiveDate,
                 anchor: estimate.milestones[i].due.anchor,
                 status:
                   allocated >= m.amountPaise
                     ? 'Paid'
-                    : row?.due && row.due < today
+                    : effectiveDate && effectiveDate < today
                       ? 'Overdue'
                       : allocated
                         ? 'Partially paid'
@@ -682,30 +714,20 @@ export async function bookingOperations(
           }
           case 'approve':
             if (
-              a.required > total ||
-              a.required >
-                q.milestones.reduce(
-                  (v, m, i) =>
-                    v +
-                    (estimate.milestones[i].due.anchor === 'acceptance'
-                      ? m.amountPaise
-                      : 0),
-                  0,
-                )
+              a.required > expectedAdvance ||
+              (hasBookingAdvance && a.required !== expectedAdvance)
             )
               fail(
-                'Approve only an amount supported by acceptance instalments.',
+                hasBookingAdvance
+                  ? 'Approve the agreed advance. Record a confirmation exception for any shortfall.'
+                  : 'Approve only an amount due by booking confirmation.',
               );
             state.required = a.required;
             note += ' · ' + a.required + ' paise';
             break;
           case 'collect': {
-            if (
-              a.date < studioDay(proof.acceptedAt) ||
-              a.date > today ||
-              advances.reduce((n, x) => n + x.net, 0) + a.paise > total
-            )
-              fail('Check payment date and remaining agreement balance.');
+            if (a.date < studioDay(proof.acceptedAt) || a.date > today)
+              fail('Check payment date.');
             bill({
               type: 'collect',
               paise: a.paise,
@@ -767,13 +789,12 @@ export async function bookingOperations(
               a.fingerprint !== fingerprint ||
               !schedule ||
               state.required === undefined ||
-              unverified ||
-              paid > total
+              unverified
             )
               fail(
                 'Refresh preview, approve the advance, reconcile payments and check event timing.',
               );
-            if (paid < state.required && !a.advanceException)
+            if (paid < requiredAdvance! && !a.advanceException)
               fail('Advance outstanding.');
             if (pending.length && !a.resourceException)
               fail('Equipment unresolved.');
@@ -792,7 +813,7 @@ export async function bookingOperations(
                 for (const r of plan)
                   if (r.event === e.sourceId) r.event = e.id;
               }
-            state.advance = paid;
+            state.advance = Math.min(paid, total);
             const bookingId = uid();
             state.bookingId = quote.bookingId = bookingId;
             quote.accepted = version;
@@ -834,23 +855,10 @@ export async function bookingOperations(
                 ),
               );
               delete p.reservedFor;
-              let balance = x.net;
-              const splits = [];
-              for (const m of [...milestones].sort(
-                (x, y) =>
-                  Number(y.rule.anchor === 'acceptance') -
-                  Number(x.rule.anchor === 'acceptance'),
-              )) {
-                const paise = Math.min(
-                  balance,
-                  m.amountPaise - toPaise(onMilestone(d, b.id, m.id)),
-                );
-                if (paise > 0) {
-                  splits.push({ project: b.id, milestone: m.id, paise });
-                  balance -= paise;
-                }
-              }
-              if (balance) fail('Unallocated balance.');
+              const project = must(
+                report(d, []).projects.find((row) => row.id === b.id),
+              );
+              const splits = allocateInOrder(project, x.net);
               if (splits.length)
                 bill({ type: 'allocate', payment: p.id, splits });
             }
@@ -863,7 +871,7 @@ export async function bookingOperations(
                 (x) => x.quantity + ' ' + x.unit + ' · ' + x.name,
               ),
               total: b.total,
-              received: paid / 100,
+              received: state.advance / 100,
               rows: milestones.map((m) => ({
                 label: m.label,
                 agreed: m.amount,
@@ -872,7 +880,12 @@ export async function bookingOperations(
               note: q.number + ' · Accepted revision ' + version,
               bookingId,
               estimateId: quoteId,
-              terms: q.terms.map((t) => t.text).join('\n'),
+              terms: [
+                ...q.terms.map((t) => t.text),
+                ...(q.standard?.sections
+                  .slice(0, -2)
+                  .map((s) => s.heading + '\n' + s.text) ?? []),
+              ].join('\n'),
             });
             b.orderId = order.id;
             d.documents.push(order);
@@ -1087,6 +1100,7 @@ export async function bookingOperations(
         state.history.push(entry);
         if (before)
           booking!.activity.push(a.type + ' · ' + actor.email + ' · ' + today);
+        await claimNewDocuments(c, session, beforeDocuments, d);
         await ops.replaceOne({ _id: quoteId }, state, { ...opt, upsert: true });
         await c.workspaceData.updateOne(
           { _id: 'studio' },
@@ -1098,6 +1112,7 @@ export async function bookingOperations(
             actor: actor.email,
             category: 'business',
             action: 'operations.' + a.type,
+            documentNumber: d.documents.slice(beforeDocuments.documents.length).at(-1)?.number,
             target: key,
             projectId: state.bookingId,
             operationId: requestId,

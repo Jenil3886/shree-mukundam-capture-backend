@@ -1,3 +1,4 @@
+import { pdfAttachment } from './documentNames.js';
 import express, {
   Router,
   type ErrorRequestHandler,
@@ -13,12 +14,16 @@ import {
 } from './quotationContent.js';
 import {
   quotationBody,
+  quotationCss,
   documentHtml,
   portalCss,
   portalHtml,
   portalScript,
 } from './quotationView.js';
-import type { QuotationRuntime } from './quotationArtifacts.js';
+import {
+  quotationFontCss,
+  type QuotationRuntime,
+} from './quotationArtifacts.js';
 import type { Actor, QuotationService } from './quotationService.js';
 import type { StudioCollections } from './database.js';
 import { WorkspaceError } from './workspaceCommands.js';
@@ -58,19 +63,20 @@ const publicErrors: ErrorRequestHandler = (error, _req, res, _next) => {
 };
 const file = (
   res: Response,
-  result: { bytes: Buffer; checksum: string; number: string; version: number },
+  result: { bytes: Buffer; checksum: string; filename: string },
 ) => {
-  const number = result.number.replace(/[^a-zA-Z0-9._-]/g, '_');
   res.set({
     'Content-Type': 'application/pdf',
-    'Content-Disposition':
-      'attachment; filename="' + number + '-V' + result.version + '.pdf"',
+    'Content-Disposition': pdfAttachment(result.filename),
     'X-Artifact-SHA256': result.checksum,
   });
   res.send(result.bytes);
 };
 
-export function staffQuotationRoutes(service: QuotationService) {
+export function staffQuotationRoutes(
+  service: QuotationService,
+  runtime: QuotationRuntime,
+) {
   const router = Router();
   const actor = (res: Response) => res.locals.workspaceActor as Actor;
   router.use(setPrivate);
@@ -101,9 +107,14 @@ export function staffQuotationRoutes(service: QuotationService) {
       actor(res),
       parse(issueInput, req.body),
     );
+    const fonts = runtime.fonts ? await quotationFontCss(runtime.fonts) : '';
     res.json({
       ...preview,
-      previewHtml: documentHtml(preview, '/quotation/logo.png'),
+      previewHtml: documentHtml(
+        preview,
+        '/quotation/logo.png',
+        fonts + quotationCss,
+      ),
     });
   });
   router.post('/issue', async (req, res) => {
