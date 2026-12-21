@@ -1,10 +1,21 @@
+import { randomUUID } from 'node:crypto';
+import { createServer, type ServerResponse } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import express from 'express';
 import { MongoClient } from 'mongodb';
 import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
+import { mountHostedFrontends } from './hostedFrontends.js';
+import { errorDetails, serviceLog } from './serviceLog.js';
 import { cloudinaryStorage } from './services/cloudinary.js';
 import { isValidEmail, normalizeEmail } from './password.js';
+
+// Let fatal exceptions terminate the process so the supervisor can replace it.
+process.on('uncaughtExceptionMonitor', (error, origin) => {
+  serviceLog('error', 'process.fatal', { origin, ...errorDetails(error) });
+});
 
 const env = process.env;
 const production = env.NODE_ENV === 'production';
@@ -136,97 +147,184 @@ if (hostedFrontends && sameSite !== 'lax') {
   throw new Error('Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.');
 }
 const client = new MongoClient(mongoUri, {
-  serverSelectionTimeoutMS: 5000,
-  connectTimeoutMS: 5000,
+  serverSelectionTimeoutMS: 5_000,
+  connectTimeoutMS: 5_000,
+  maxPoolSize: 20,
+  maxConnecting: 2,
+  waitQueueTimeoutMS: 3_000,
 });
-let server:
-  ReturnType<Awaited<ReturnType<typeof createApp>>['listen']> | undefined;
-let shuttingDown = false;
+const startup = new AbortController();
+const started = performance.now();
+let app: Awaited<ReturnType<typeof createApp>> | undefined;
+let warmingFrontend: ReturnType<typeof express> | undefined;
+let phase = 'http.bind';
+const server = createServer(
+  {
+    // Bound HTTP input without imposing an execution deadline on writes or SSE.
+    headersTimeout: 125_000,
+    requestTimeout: 130_000,
+    keepAliveTimeout: 120_000,
+    connectionsCheckingInterval: 5_000,
+  },
+  (req, res) => {
+    if (app && !startup.signal.aborted) {
+      app(req, res);
+      return;
+    }
+    const live = req.url?.split('?')[0] === '/livez' && !startup.signal.aborted;
+    if (
+      warmingFrontend &&
+      !startup.signal.aborted &&
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      !/^\/(?:api|healthz|readyz|livez|quotation)(?:[/?]|$)/i.test(
+        req.url ?? '',
+      )
+    ) {
+      warmingFrontend(req, res);
+      return;
+    }
+    sendStatus(res, live);
+  },
+);
 
-try {
-  if (hostedFrontends) {
-    await Promise.all(
-      Object.values(hostedFrontends).map((directory) =>
-        access(resolve(directory, 'index.html')),
-      ),
-    );
-  }
-  await client.connect();
-  const app = await createApp({
-    db: client.db(databaseName),
-    workspaceAccess: {
-      adminEmails,
-      mail:
-        smtp && emailFrom
-          ? {
-              verify: () => smtp.verify(),
-              async send(email, subject, text) {
-                const result = await smtp.sendMail({
-                  from: emailFrom,
-                  to: email,
-                  subject,
-                  text,
-                });
-                if (!result.accepted.length)
-                  throw new Error('SMTP did not accept the recipient.');
-              },
-            }
-          : undefined,
-    },
-    auth: {
-      origin,
-      studioOrigin,
-      secure: production,
-      sameSite,
-    },
-    storage,
-    trustProxy,
-    hostedFrontends,
+function sendStatus(res: ServerResponse, live: boolean) {
+  res.writeHead(live ? 200 : 503, {
+    'Cache-Control': 'no-store',
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Request-ID': randomUUID(),
+    ...(!live && { 'Retry-After': '2' }),
   });
-
-  server = app.listen(port, host, () => {
-    console.log(`Studio server listening on ${host}:${port}`);
-  });
-  server.once('close', () => app.emit('shutdown'));
-  server.on('error', (error: NodeJS.ErrnoException) => {
-    console.error(
-      `HTTP server failed to listen (${error.code ?? 'unknown error'}). Verify PORT and HOST.`,
-    );
-    process.exitCode = 1;
-    void client.close();
-  });
-} catch (error) {
-  const reason = error instanceof Error ? error.name : 'UnknownError';
-  console.error(
-    `Backend startup failed (${reason}). Check required environment variables, MongoDB availability and database permissions.`,
-  );
-  await client.close().catch(() => undefined);
-  process.exitCode = 1;
+  res.end(JSON.stringify({ status: live ? 'ok' : 'unavailable' }));
 }
 
-async function shutdown(signal: string) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`Received ${signal}; closing HTTP and MongoDB connections.`);
-  if (!server) {
-    await client.close();
-    return;
-  }
-  const closing = server;
-  const deadline = setTimeout(() => closing.closeAllConnections(), 5_000);
+async function shutdown(reason: string, exitCode = 0) {
+  if (startup.signal.aborted) return;
+  startup.abort();
+  process.exitCode = exitCode;
+  serviceLog('info', 'service.draining', { reason });
+  app?.emit('shutdown');
+  const deadline = setTimeout(() => server.closeAllConnections(), 20_000);
   deadline.unref();
-  await new Promise<void>((resolve) => {
-    closing.close((error) => {
-      if (error) {
-        console.error('HTTP server did not close cleanly.');
-        process.exitCode = 1;
-      }
-      resolve();
-    });
-  });
+  await new Promise<void>((resolve) => server.close(() => resolve()));
   clearTimeout(deadline);
   await client.close();
+  serviceLog('info', 'service.stopped', { reason, exitCode });
 }
 
-process.once('SIGINT', () => void shutdown('SIGINT'));
-process.once('SIGTERM', () => void shutdown('SIGTERM'));
+function stop(reason: string, exitCode?: number) {
+  void shutdown(reason, exitCode).catch((error: unknown) => {
+    serviceLog('error', 'service.shutdown.failure', errorDetails(error));
+    process.exitCode = 1;
+  });
+}
+
+process.once('SIGINT', () => stop('SIGINT'));
+process.once('SIGTERM', () => stop('SIGTERM'));
+
+server.on('error', (error) => {
+  serviceLog('error', 'http.server.failure', errorDetails(error));
+  stop('http-error', 1);
+});
+
+async function initialize() {
+  try {
+    phase = 'assets.check';
+    if (hostedFrontends) {
+      await Promise.all(
+        Object.values(hostedFrontends).map((directory) =>
+          access(resolve(directory, 'index.html')),
+        ),
+      );
+    }
+
+    if (hostedFrontends && !startup.signal.aborted) {
+      warmingFrontend = express();
+      warmingFrontend.disable('x-powered-by');
+      warmingFrontend.use((_req, res, next) => {
+        res.set('Referrer-Policy', 'no-referrer');
+        next();
+      });
+      mountHostedFrontends(warmingFrontend, hostedFrontends);
+      warmingFrontend.use((_req, res) => sendStatus(res, false));
+    }
+
+    phase = 'mongo.connect';
+    const connecting = performance.now();
+    for (let attempt = 1; ; attempt++) {
+      startup.signal.throwIfAborted();
+      try {
+        await client.connect();
+        break;
+      } catch (error) {
+        const details = errorDetails(error);
+        if (details.errorType !== 'MongoServerSelectionError' || attempt >= 3)
+          throw error;
+        serviceLog('warn', 'mongo.connect.retry', { attempt, ...details });
+        await delay(attempt * 1_000, undefined, { signal: startup.signal });
+      }
+    }
+    serviceLog('info', 'mongo.connected', {
+      durationMs: Math.round(performance.now() - connecting),
+    });
+    startup.signal.throwIfAborted();
+
+    phase = 'app.initialize';
+    app = await createApp({
+      db: client.db(databaseName),
+      workspaceAccess: {
+        adminEmails,
+        mail:
+          smtp && emailFrom
+            ? {
+                verify: () => smtp.verify(),
+                async send(email, subject, text) {
+                  const result = await smtp.sendMail({
+                    from: emailFrom,
+                    to: email,
+                    subject,
+                    text,
+                  });
+                  if (!result.accepted.length)
+                    throw new Error('SMTP did not accept the recipient.');
+                },
+              }
+            : undefined,
+      },
+      auth: {
+        origin,
+        studioOrigin,
+        secure: production,
+        sameSite,
+      },
+      storage,
+      trustProxy,
+      hostedFrontends,
+    });
+    if (startup.signal.aborted) {
+      app.emit('shutdown');
+      return;
+    }
+    serviceLog('info', 'service.ready', {
+      durationMs: Math.round(performance.now() - started),
+      rssMiB: Math.round(process.memoryUsage.rss() / 1024 ** 2),
+    });
+  } catch (error) {
+    if (startup.signal.aborted) return;
+    serviceLog('error', 'service.startup.failure', {
+      phase,
+      ...errorDetails(error),
+      durationMs: Math.round(performance.now() - started),
+    });
+    stop('startup-error', 1);
+  }
+}
+
+server.listen(port, host, () => {
+  serviceLog('info', 'http.listening', {
+    host,
+    port,
+    durationMs: Math.round(performance.now() - started),
+  });
+  void initialize();
+});

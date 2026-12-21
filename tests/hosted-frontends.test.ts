@@ -113,6 +113,8 @@ test(
     const publicOrigin = 'https://portfolio.example.test';
     const email = 'owner@example.test';
     const password = 'Fixture-password-123!';
+    const startedUpload = Promise.withResolvers<void>();
+    const finishUpload = Promise.withResolvers<void>();
     const abort = new AbortController();
     try {
       await client.connect();
@@ -139,6 +141,8 @@ test(
         storage: {
           async upload(bytes) {
             assert.equal((await sharp(bytes).metadata()).format, 'webp');
+            startedUpload.resolve();
+            await finishUpload.promise;
             return {
               src: 'https://images.example.test/replacement.webp',
               width: 12,
@@ -257,11 +261,23 @@ test(
           ).status,
           403,
         );
-        const replaced = await fetch(photoPath, {
-          method: 'PUT',
-          headers: { ...headers, Origin: studioOrigin },
-          body: upload(),
-        });
+        const replace = () =>
+          fetch(photoPath, {
+            method: 'PUT',
+            headers: { ...headers, Origin: studioOrigin },
+            body: upload(),
+          });
+        const firstUpload = replace();
+        await startedUpload.promise;
+        try {
+          const busy = await replace();
+          assert.equal(busy.status, 503);
+          assert.equal(busy.headers.get('retry-after'), '2');
+          assert.ok(busy.headers.get('x-request-id'));
+        } finally {
+          finishUpload.resolve();
+        }
+        const replaced = await firstUpload;
         assert.equal(replaced.status, 200);
         assert.equal((await replaced.json()).revision, 1);
 

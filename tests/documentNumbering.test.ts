@@ -167,12 +167,33 @@ test(
       reason: 'Fixture cancellation',
       change: { kind: 'cancel' },
     });
-    const bookingId = await f.send({
-      type: 'quote.accept',
-      id: estimateId,
-      version: 1,
-      clientAccepted: true,
-    });
+    const accept = {
+      requestId: randomUUID(),
+      revision: (await f.current()).revision,
+      command: {
+        type: 'quote.accept',
+        id: estimateId,
+        version: 1,
+        clientAccepted: true,
+      },
+    };
+    const accepted = await Promise.all([
+      f.call('commands', accept),
+      f.call('commands', accept),
+    ]);
+    assert.deepEqual(
+      accepted.map((r) => r.status),
+      [200, 200],
+    );
+    const [bookingId, repeatedBookingId] = await Promise.all(
+      accepted.map(async (r) => (await r.json()).result.id),
+    );
+    assert.equal(repeatedBookingId, bookingId);
+    assert.equal(
+      await f.send(accept.command),
+      bookingId,
+      'A distinct request for the same issued estimate keeps its booking',
+    );
     const booking = (await f.current()).data.bookings.find(
       (item) => item.id === bookingId,
     )!;
@@ -181,15 +202,33 @@ test(
     )!;
     assert.equal(bookingOrder.number, 'ORD-000002');
 
-    async function collect(type: string, operation: object) {
-      const response = await f.call(type, {
+    async function collect(
+      type: string,
+      operation: { type: string; [key: string]: unknown },
+    ) {
+      const request = {
         requestId: randomUUID(),
         client: booking.clientId,
         revision: (await f.current()).revision,
         operation,
-      });
-      assert.equal(response.status, 200, await response.clone().text());
-      return (await response.json()).id;
+      };
+      const payments = await Promise.all([
+        f.call(type, request),
+        f.call(type, request),
+      ]);
+      for (const response of payments)
+        assert.equal(response.status, 200, await response.clone().text());
+      const [first, replay] = await Promise.all(payments.map((r) => r.json()));
+      assert.equal(replay.id, first.id);
+      if (operation.type === 'collect') {
+        const duplicate = await f.call(type, {
+          ...request,
+          requestId: randomUUID(),
+          revision: (await f.current()).revision,
+        });
+        assert.equal(duplicate.status, 409);
+      }
+      return first.id;
     }
 
     for (const [paise, reference, autoProject] of [

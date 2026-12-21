@@ -516,7 +516,8 @@ test(
       (quote) => quote.id === saved.id,
     )!;
     assert.deepEqual(compact.versions, []);
-    assert.equal(compact.number, first.number);
+    assert.equal(compact.number, undefined);
+    assert.equal(first.number, '');
     const costPath = 'costs/' + saved.id + '/1';
     const cost = {
       requestId: uid(),

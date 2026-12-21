@@ -1,4 +1,9 @@
-import { claimNumber, nextSeriesNumber, prepareDocumentSequences } from './documentNumbers.js';
+import { errorDetails, serviceLog } from './serviceLog.js';
+import {
+  claimNumber,
+  nextSeriesNumber,
+  prepareDocumentSequences,
+} from './documentNumbers.js';
 import { documentDay, documentFilename } from './documentNames.js';
 import { readFile } from 'node:fs/promises';
 import { requireDefaults } from './estimateDefaults.js';
@@ -347,7 +352,7 @@ export function quotationService(
       {
         _id: key,
         $or: [
-          { state: { $in: ['pending', 'failed'] } },
+          { state: 'pending' },
           { state: 'processing', leaseUntil: { $lte: started } },
         ],
       },
@@ -415,10 +420,10 @@ export function quotationService(
         if (completed.modifiedCount)
           await record(issue, 'pdf-ready', 'renderer', session);
       });
-    } catch {
-      console.warn({
-        event: 'artifact.processing.failure',
+    } catch (error) {
+      serviceLog('warn', 'artifact.processing.failure', {
         operationId: lease,
+        ...errorDetails(error),
       });
       await c.quoteArtifacts.updateOne(
         { _id: key, lease },
@@ -429,23 +434,47 @@ export function quotationService(
       );
     }
   }
-  function enqueue(key: string) {
-    void processArtifact(key).catch(() => {});
-  }
+  // Keep queued work in MongoDB and claim it only when this process is free.
+  // The existing lease still prevents two processes from publishing one artifact.
+  let draining: Promise<void> | undefined;
+  let requested = false;
+  let stopped = false;
   async function recoverPending() {
-    const jobs = await c.quoteArtifacts
-      .find(
-        {
-          $or: [
-            { state: 'pending' },
-            { state: 'processing', leaseUntil: { $lte: now() } },
-          ],
-        },
-        { projection: { _id: 1 } },
-      )
-      .limit(10)
-      .toArray();
-    for (const job of jobs) enqueue(job._id);
+    if (stopped) return;
+    requested = true;
+    draining ??= (async () => {
+      try {
+        while (requested && !stopped) {
+          requested = false;
+          const job = await c.quoteArtifacts.findOne(
+            {
+              $or: [
+                { state: 'pending' },
+                { state: 'processing', leaseUntil: { $lte: now() } },
+              ],
+            },
+            { projection: { _id: 1 } },
+          );
+          if (job && !stopped) {
+            await processArtifact(job._id);
+            requested = true;
+          }
+        }
+      } finally {
+        draining = undefined;
+      }
+    })();
+    await draining;
+  }
+
+  function kickArtifacts() {
+    void recoverPending().catch((error: unknown) =>
+      serviceLog('warn', 'artifact.recovery.failure', errorDetails(error)),
+    );
+  }
+
+  function stopArtifacts() {
+    stopped = true;
   }
 
   async function preview(actor: Actor, input: IssueInput) {
@@ -645,7 +674,7 @@ export function quotationService(
         );
       result = replay;
     }
-    enqueue(issueKey(result.id, result.version));
+    kickArtifacts();
     return result;
   }
 
@@ -838,7 +867,11 @@ export function quotationService(
     const key = issueKey(quoteId, version);
     if (action === 'retry') {
       await issueFor(key);
-      enqueue(key);
+      await c.quoteArtifacts.updateOne(
+        { _id: key, state: 'failed' },
+        { $set: { state: 'pending' } },
+      );
+      kickArtifacts();
       return;
     }
     if (action === 'repair') {
@@ -1350,7 +1383,8 @@ export function quotationService(
     accept,
     feedback,
     offline,
-    recoverPending,
+    kickArtifacts,
+    stopArtifacts,
     processArtifact,
   };
 }

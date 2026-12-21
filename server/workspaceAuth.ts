@@ -626,5 +626,17 @@ export function workspaceAuth(
     protectOrigin(origin, portfolioOnStudioOrigin ? studioOrigin : undefined),
     sessionRoutes(true),
   );
-  return { router, portfolio, requireOwner, requireWorkspace };
+  function closeSessionStreams() {
+    for (const group of sessionListeners.values()) {
+      clearTimeout(group.heartbeat);
+      for (const res of group.responses) res.end();
+    }
+  }
+  return {
+    router,
+    portfolio,
+    requireOwner,
+    requireWorkspace,
+    closeSessionStreams,
+  };
 }

@@ -1,6 +1,6 @@
 import type { QuotationRuntime } from '../server/quotationArtifacts.js';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, type RequestListener } from 'node:http';
 import { once } from 'node:events';
 import { MongoClient } from 'mongodb';
 import assert from 'node:assert/strict';
@@ -141,6 +141,17 @@ export async function fixture(
     }
     return request(path, body);
   }
+  function disconnectNextWorkspaceResponse(path: string) {
+    const disconnect: RequestListener = (req, res) => {
+      if (req.url !== '/api/workspace/' + path || req.method !== 'POST') return;
+      server.off('request', disconnect);
+      res.end = () => {
+        res.destroy();
+        return res;
+      };
+    };
+    server.prependListener('request', disconnect);
+  }
   const current = async () =>
     (await c.workspaceData.findOne({ _id: 'studio' }))!;
   async function send(command: object, role = 'owner', status = 200) {
@@ -157,5 +168,5 @@ export async function fixture(
     assert.equal(r.status, status, JSON.stringify(body).slice(0, 400));
     return body.result?.id;
   }
-  return { db, c, call, send, current, origin, password, members, restart };
+  return { db, c, call, send, current, origin, password, members, restart, disconnectNextWorkspaceResponse };
 }
