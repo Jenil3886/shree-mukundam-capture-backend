@@ -2396,24 +2396,38 @@ test(
   opsTest,
   async (t) => {
     const f = await operationsFixture(t);
-    const inquiry = await fetch(f.origin + '/api/enquiries', {
-      method: 'POST',
-      headers: {
-        Origin: 'http://localhost:5175',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        requestId: uid(),
-        name: client.name,
-        phone: '0000000000',
-        city: 'Surat',
-        category: 'Portrait',
-        date: '2027-01-16',
-        requirements: 'Studio portraits',
-      }),
-    });
+    const sendEnquiry = (category: string, requestId: string) =>
+      fetch(f.origin + '/api/enquiries', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://localhost:5175',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requestId,
+          name: client.name,
+          phone: '0000000000',
+          city: 'Surat',
+          category,
+          date: '2027-01-16',
+          requirements: 'Studio portraits',
+        }),
+      });
+    const enquiryId = uid();
+    const inquiry = await sendEnquiry('  Ring Ceremony / family portraits  ', enquiryId);
     assert.equal(inquiry.status, 201);
-    const lead = (await f.current()).data.leads[0];
+    assert.equal((await sendEnquiry('Ring Ceremony / family portraits', enquiryId)).status, 200);
+    const stored = (await f.current()).data.leads;
+    assert.equal(stored.length, 1);
+    const lead = stored[0];
+    assert.equal(lead.shoot?.category, 'Ring Ceremony / family portraits');
+    assert.match(lead.request, /^Ring Ceremony \/ family portraits/);
+    assert.equal((await sendEnquiry('Portrait', uid())).status, 201);
+    assert.equal((await sendEnquiry('', uid())).status, 201);
+    assert.equal((await sendEnquiry('x'.repeat(151), uid())).status, 422);
+    assert.deepEqual((await f.current()).data.leads.map((entry) => entry.shoot?.category), [
+      'Ring Ceremony / family portraits', 'Portrait', '',
+    ]);
     const d = portrait();
     const created = await f.call('structured-estimates/versions', {
       leadId: lead.id,

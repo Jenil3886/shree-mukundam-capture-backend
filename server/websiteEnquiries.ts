@@ -14,7 +14,8 @@ const input = z.object({
   phone: text(30)
     .regex(/^\+?[\d\s()-]{7,29}$/)
     .refine((value) => (value.match(/\d/g)?.length ?? 0) >= 7),
-  category: z.enum(['Wedding', 'Portrait', 'Travel']),
+  // Keep the wire and CRM field name used by existing website clients.
+  category: text(150),
   city: text(100).min(1),
   date: z.iso.date().or(z.literal('')),
   story: text(150).optional(),
@@ -37,7 +38,7 @@ export function websiteEnquiries(
     if (!parsed.success) {
       res.status(422).json({
         message:
-          'Check your name, phone number, city and shoot details, then try again.',
+          'Check your name, phone number, location and enquiry details, then try again.',
       });
       return;
     }
