@@ -129,6 +129,8 @@ const outputFields = z.strictObject({
 });
 const output = row.extend({
   ...outputFields.shape,
+  timelineOverride: z.boolean().optional(),
+  deliveryOverride: z.boolean().optional(),
   coverageMode: z.enum(['all', 'combined', 'selected']).optional(),
   eventIds: z.array(id).max(30).optional(),
   eventId: id.optional(),
@@ -182,6 +184,8 @@ const tax = z.strictObject({
   note: short,
 });
 export const scopeSchema = z.strictObject({
+  showDeliveryTimelines: z.boolean().optional(),
+  deliveryNotes: notes.optional(),
   proposal: proposal.optional(),
   events: z.array(event).max(30),
   deliverables: z.array(output).max(60),
@@ -195,6 +199,34 @@ export const scopeSchema = z.strictObject({
   termsTemplate: ref.optional(),
   paymentTemplate: ref.optional(),
 });
+export const sampleScopeSchema = scopeSchema.omit({ package: true }).extend({
+  events: z
+    .array(
+      event.omit({
+        date: true,
+        endDate: true,
+        start: true,
+        end: true,
+        venue: true,
+      }),
+    )
+    .min(1)
+    .max(30),
+});
+export type SampleScope = z.infer<typeof sampleScopeSchema>;
+export function sampleEstimateScope(scope: SampleScope): Scope {
+  return {
+    ...scope,
+    events: scope.events.map((event) => ({
+      ...event,
+      date: '',
+      start: '',
+      end: '',
+      venue: '',
+    })),
+  };
+}
+
 export const estimateSchema = scopeSchema.extend({
   title: name,
   change: notes,
@@ -227,6 +259,7 @@ export type Scope = z.infer<typeof scopeSchema>;
 export type Estimate = z.infer<typeof estimateSchema>;
 
 const catalogBase = z.strictObject({
+  availability: z.enum(['available', 'coming-soon', 'disabled']).optional(),
   name,
   category: short,
   description: notes,
@@ -318,7 +351,10 @@ function percent(amount: number, basisPoints: number) {
 
 export function calculateMilestones(
   totalPaise: number,
-  schedule: readonly Pick<Scope['milestones'][number], 'id' | 'mode' | 'value'>[],
+  schedule: readonly Pick<
+    Scope['milestones'][number],
+    'id' | 'mode' | 'value'
+  >[],
 ) {
   const remaining = schedule.filter((item) => item.mode === 'remaining');
   if (remaining.length > 1) invalid('Use one remaining-balance milestone.');

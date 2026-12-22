@@ -4,7 +4,7 @@ import { access, readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const backend = fileURLToPath(new URL('..', import.meta.url));
@@ -84,11 +84,90 @@ try {
       'The development launcher needs a development backend environment.',
     );
 
+  const packageMode = process.argv.includes('--packages');
+  const databaseUri =
+    process.env.SHREE_PACKAGES_LOCAL_MONGO_URI ??
+    localEnv.SHREE_PACKAGES_LOCAL_MONGO_URI;
+  const databaseName =
+    process.env.SHREE_PACKAGES_LOCAL_MONGO_DB ??
+    localEnv.SHREE_PACKAGES_LOCAL_MONGO_DB;
+  if (
+    packageMode &&
+    (!/^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+\/(?:\?[^#]*)?$/.test(
+      databaseUri ?? '',
+    ) ||
+      !/^shree_packages_(?:local|test)(?:_[a-z0-9]+)?$/.test(
+        databaseName ?? '',
+      ))
+  ) {
+    throw new Error(
+      'Package mode requires a single loopback replica-set URI and a dedicated shree_packages_local or shree_packages_test database.',
+    );
+  }
+  function localPort(key, fallback) {
+    const port = packageMode ? Number(process.env[key] ?? fallback) : fallback;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(key + ' must be a valid TCP port.');
+    }
+    return port;
+  }
+  const apiPort = localPort('SHREE_PACKAGE_API_PORT', 3001);
+  const studioPort = localPort('SHREE_PACKAGE_STUDIO_PORT', 5181);
+  const sitePort = localPort('SHREE_PACKAGE_SITE_PORT', 5175);
+  const apiOrigin = 'http://127.0.0.1:' + apiPort;
+  const studioOrigin = 'http://localhost:' + studioPort;
+  const siteOrigin = 'http://localhost:' + sitePort;
+  const packagesEnvironment = packageMode
+    ? {
+        STUDIO_STRUCTURED_ESTIMATES: 'true',
+        STUDIO_QUOTATIONS_LOCAL: 'true',
+        QUOTATION_ORIGIN: studioOrigin,
+        SHREE_PACKAGES_LOCAL_MONGO_URI: databaseUri,
+        SHREE_PACKAGES_LOCAL_MONGO_DB: databaseName,
+        QUOTATION_RENDERER_VERSION: 'local-chrome-1',
+        QUOTATION_LOGO: resolve(studio, 'public/brand/shree-capture-dark.png'),
+        QUOTATION_SERIF: resolve(
+          studio,
+          'node_modules/@fontsource/cormorant-garamond/files/cormorant-garamond-latin-600-normal.woff2',
+        ),
+        QUOTATION_SANS: resolve(
+          studio,
+          'node_modules/@fontsource/dm-sans/files/dm-sans-latin-400-normal.woff2',
+        ),
+      }
+    : {};
+  const storageDir =
+    process.env.QUOTATION_STORAGE_DIR ?? localEnv.QUOTATION_STORAGE_DIR;
+  if (
+    packageMode &&
+    (!(process.env.QUOTATION_CHROME || localEnv.QUOTATION_CHROME) ||
+      !isAbsolute(storageDir ?? ''))
+  ) {
+    throw new Error(
+      'Package mode requires QUOTATION_CHROME and an absolute private QUOTATION_STORAGE_DIR.',
+    );
+  }
+  function viteArgs(port) {
+    return [
+      'node_modules/vite/bin/vite.js',
+      '--port',
+      String(port),
+      ...(packageMode ? ['--bypass-lock'] : []),
+    ];
+  }
+  function packageCache(app, port) {
+    return packageMode
+      ? {
+          SHREE_DEV_VITE_CACHE: resolve(storageDir, 'vite-' + app + '-' + port),
+        }
+      : {};
+  }
+
   try {
     await Promise.all([
-      checkPort(3001, '127.0.0.1'),
-      checkPort(5181, 'localhost'),
-      checkPort(5175, 'localhost'),
+      checkPort(apiPort, '127.0.0.1'),
+      checkPort(studioPort, 'localhost'),
+      checkPort(sitePort, 'localhost'),
     ]);
   } catch (error) {
     if (error.code === 'EADDRINUSE')
@@ -108,35 +187,44 @@ try {
     {
       NODE_ENV: 'development',
       HOST: '127.0.0.1',
-      PORT: '3001',
-      SITE_ORIGIN: 'http://localhost:5175',
-      STUDIO_ORIGIN: 'http://localhost:5181',
+      PORT: String(apiPort),
+      SITE_ORIGIN: siteOrigin,
+      STUDIO_ORIGIN: studioOrigin,
       HOSTED_FRONTENDS_DIR: '',
       SESSION_COOKIE_SAME_SITE: 'lax',
       TRUST_PROXY_HOPS: '0',
+      ...packagesEnvironment,
     },
   );
-  await waitFor('http://127.0.0.1:3001/healthz');
+  await waitFor(apiOrigin + '/healthz');
   if (!stopping) {
-    start('Studio', studio, ['node_modules/vite/bin/vite.js'], {
+    start('Studio', studio, viteArgs(studioPort), {
       VITE_API_BASE_URL: '/api',
+      SHREE_DEV_API_TARGET: apiOrigin,
+      ...packageCache('studio', studioPort),
       VITE_STUDIO_CANONICAL_URL: '',
-      VITE_PORTFOLIO_URL: 'http://localhost:5175',
+      VITE_PORTFOLIO_URL: siteOrigin,
       VITE_PORTFOLIO_EDITOR_URL: '',
     });
-    start('Public portfolio', portfolio, ['node_modules/vite/bin/vite.js'], {
+    start('Public portfolio', portfolio, viteArgs(sitePort), {
       VITE_API_BASE_URL: '/api',
-      VITE_STUDIO_URL: 'http://localhost:5181',
+      SHREE_DEV_API_TARGET: apiOrigin,
+      ...packageCache('site', sitePort),
+      VITE_STUDIO_URL: studioOrigin,
       VITE_PORTFOLIO_EDITOR_URL: '',
       VITE_PUBLIC_SITE_URL: '',
     });
     await Promise.all([
-      waitFor('http://localhost:5181/api/workspace/access/bootstrap-status'),
-      waitFor('http://localhost:5175/api/photos'),
+      waitFor(studioOrigin + '/api/workspace/access/bootstrap-status'),
+      waitFor(siteOrigin + '/api/photos'),
     ]);
     if (!stopping)
       console.log(
-        'Studio http://localhost:5181/studio/login · Portfolio http://localhost:5175/',
+        'Studio ' +
+          studioOrigin +
+          '/studio/login · Portfolio ' +
+          siteOrigin +
+          '/',
       );
   }
 } catch (error) {

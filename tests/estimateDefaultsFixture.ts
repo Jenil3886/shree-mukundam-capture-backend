@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { DefaultPaymentTerm } from '../server/workspaceModel.js';
 import type { StudioCollections } from '../server/database.js';
 import { standardTopics } from '../server/estimateDefaults.js';
 import { catalogSchema } from '../server/structuredEstimate.js';
@@ -16,19 +17,37 @@ export const text = [
 // Fictional policy for local tests only. Studio defaults are owner-configured.
 export function samplePaymentTerms() {
   return [
-    { id: randomUUID(), name: 'Reserve the date', value: 3333, paymentTrigger: 'booking' },
-    { id: randomUUID(), name: 'First event', value: 3333, paymentTrigger: 'event-start' },
-    { id: randomUUID(), name: 'Final handover', value: 3334, paymentTrigger: 'delivery' },
+    {
+      id: randomUUID(),
+      name: 'Reserve the date',
+      value: 3333,
+      paymentTrigger: 'booking',
+    },
+    {
+      id: randomUUID(),
+      name: 'First event',
+      value: 3333,
+      paymentTrigger: 'event-start',
+    },
+    {
+      id: randomUUID(),
+      name: 'Final handover',
+      value: 3334,
+      paymentTrigger: 'delivery',
+    },
   ] as const;
 }
-export async function sampleDefaults(c: StudioCollections) {
+export async function sampleDefaults(
+  c: StudioCollections,
+  paymentTerms: readonly DefaultPaymentTerm[] = samplePaymentTerms(),
+) {
   const items = [
     {
       kind: 'proposal',
       name: 'Sample only',
       preset: 'Studio default',
       approvedStandard: true,
-      paymentTerms: samplePaymentTerms(),
+      paymentTerms,
       proposal: {
         contacts: true,
         optionalServices: true,

@@ -58,11 +58,32 @@ const studioOrigin = configuredOrigin(
   'STUDIO_ORIGIN',
   production ? undefined : 'http://localhost:5181',
 );
-// Development must never inherit hosted database credentials from .env or the shell.
+// Development ignores hosted database credentials. The package stack can opt into a separate loopback database.
+const packageMongoUri = production
+  ? undefined
+  : env.SHREE_PACKAGES_LOCAL_MONGO_URI;
+const packageDatabase = production
+  ? undefined
+  : env.SHREE_PACKAGES_LOCAL_MONGO_DB;
+if (
+  (packageMongoUri || packageDatabase) &&
+  (!/^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+\/(?:\?[^#]*)?$/.test(
+    packageMongoUri ?? '',
+  ) ||
+    !/^shree_packages_(?:local|test)(?:_[a-z0-9]+)?$/.test(
+      packageDatabase ?? '',
+    ))
+) {
+  throw new Error(
+    'Use a dedicated loopback MongoDB database for local packages.',
+  );
+}
 const mongoUri = production
   ? required('MONGODB_URI')
-  : 'mongodb://127.0.0.1:27017/?directConnection=true';
-const databaseName = production ? required('MONGODB_DB') : 'shree_mukundam';
+  : (packageMongoUri ?? 'mongodb://127.0.0.1:27017/?directConnection=true');
+const databaseName = production
+  ? required('MONGODB_DB')
+  : (packageDatabase ?? 'shree_mukundam');
 if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
   throw new Error('MONGODB_URI must use mongodb:// or mongodb+srv://.');
 }
@@ -93,23 +114,26 @@ try {
 if (smtpUrl && !['smtp:', 'smtps:'].includes(smtpUrl.protocol)) {
   throw new Error('SMTP_URL must use smtp:// or smtps://.');
 }
-const smtp = smtpUrl
-  ? nodemailer.createTransport({
-      host: smtpUrl.hostname,
-      port: Number(smtpUrl.port || (smtpUrl.protocol === 'smtps:' ? 465 : 587)),
-      secure: smtpUrl.protocol === 'smtps:',
-      requireTLS: production && smtpUrl.protocol === 'smtp:',
-      auth: smtpUrl.username
-        ? {
-            user: decodeURIComponent(smtpUrl.username),
-            pass: decodeURIComponent(smtpUrl.password),
-          }
-        : undefined,
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 20000,
-    })
-  : undefined;
+const smtp =
+  !packageDatabase && smtpUrl
+    ? nodemailer.createTransport({
+        host: smtpUrl.hostname,
+        port: Number(
+          smtpUrl.port || (smtpUrl.protocol === 'smtps:' ? 465 : 587),
+        ),
+        secure: smtpUrl.protocol === 'smtps:',
+        requireTLS: production && smtpUrl.protocol === 'smtp:',
+        auth: smtpUrl.username
+          ? {
+              user: decodeURIComponent(smtpUrl.username),
+              pass: decodeURIComponent(smtpUrl.password),
+            }
+          : undefined,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 20000,
+      })
+    : undefined;
 const emailFrom = env.SMTP_FROM?.trim();
 const adminEmails = new Set(
   (env.STUDIO_ADMIN_EMAILS ?? '')
@@ -121,6 +145,7 @@ if ([...adminEmails].some((email) => !isValidEmail(email))) {
   throw new Error('STUDIO_ADMIN_EMAILS must contain valid email addresses.');
 }
 const storage =
+  !packageDatabase &&
   env.CLOUDINARY_CLOUD_NAME &&
   env.CLOUDINARY_API_KEY &&
   env.CLOUDINARY_API_SECRET

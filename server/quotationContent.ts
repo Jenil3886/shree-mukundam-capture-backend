@@ -1,3 +1,4 @@
+import { deliveryWording, drivePolicy } from './packageDelivery.js';
 import { covers, type Standard } from './estimateDefaults.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -84,6 +85,7 @@ export const issueInput = z.strictObject({
   exclusions: text,
   exceptionReason: z.string().trim().max(800).optional(),
   policiesReviewed: z.literal(true),
+  deliveryTimelinesConfirmed: z.literal(true).optional(),
   supersede: z.boolean(),
 });
 export type IssueInput = z.infer<typeof issueInput>;
@@ -137,7 +139,10 @@ const dueLabels = {
   booking: 'the studio confirms your booking',
 };
 type Draft = StructuredVersion['estimate'];
-function describeDue(due: Draft['milestones'][number]['due'], draft: Draft) {
+export function describeDue(
+  due: Draft['milestones'][number]['due'],
+  draft: Draft,
+) {
   if (due.anchor === 'fixed')
     return new Intl.DateTimeFormat('en-IN', {
       dateStyle: 'medium',
@@ -189,6 +194,14 @@ export function prepareQuotation(
     config.validityDays ??
     reject('Choose an approved quotation validity window.');
   const draft = source.estimate;
+  if (
+    draft.showDeliveryTimelines &&
+    draft.deliverables.some((item) => item.deadline) &&
+    !input.deliveryTimelinesConfirmed
+  )
+    reject('Confirm the client-facing delivery timelines before issuing.');
+  const deliveryNotes =
+    draft.deliveryNotes ?? deliveryWording(draft.deliverables);
   const totals = validateScope(draft);
   if (JSON.stringify(totals) !== JSON.stringify(source.totals))
     reject('The saved pricing no longer reconciles.');
@@ -267,7 +280,14 @@ export function prepareQuotation(
     })),
     standard,
     proposal: {
-      sections: (draft.proposal?.sections ?? []).filter(
+      sections: [
+        ...(draft.proposal?.sections ?? []).filter(
+          (s) => s.heading !== 'Delivery method' || s.text !== drivePolicy,
+        ),
+        ...(deliveryNotes
+          ? [{ heading: 'Delivery method', text: deliveryNotes, enabled: true }]
+          : []),
+      ].filter(
         (s) => s.enabled && s.text && !standardWording.has(s.text.trim()),
       ),
       photos: draft.proposal?.portfolio ? draft.proposal.photos : [],
@@ -301,7 +321,9 @@ export function prepareQuotation(
         .filter(([, value]) => value !== undefined)
         .map(([label, value]) => ({ label, value: String(value) })),
       deliveryMethod: item.deliveryMethod,
-      deadline: describeDue(item.deadline!, draft),
+      deadline: draft.showDeliveryTimelines
+        ? describeDue(item.deadline!, draft)
+        : '',
       dependencies: item.dependencies,
       galleryAccessDays: item.galleryAccessDays ?? null,
       retentionDays: item.retentionDays ?? null,

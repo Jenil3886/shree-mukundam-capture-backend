@@ -26,6 +26,9 @@ export interface PrivateQuotationStorage {
 export interface QuotationRenderer {
   version: string;
   render(content: IssuedContent): Promise<Buffer>;
+  renderDocument?(
+    html: (logo: string, fonts: string) => string,
+  ): Promise<Buffer>;
 }
 export interface QuotationVerifier {
   method: string;
@@ -119,42 +122,55 @@ export function chromeQuotationRenderer(
   version: string,
   paths: BrandAssets,
 ): QuotationRenderer {
+  // Both document types share this renderer and the same Chrome slot.
+  let active = Promise.resolve();
+  function enqueue(makeHtml: (logo: string, fonts: string) => string) {
+    const job = active.then(() => renderDocument(makeHtml));
+    active = job.then(
+      () => {},
+      () => {},
+    );
+    return job;
+  }
+  async function renderDocument(
+    makeHtml: (logo: string, fonts: string) => string,
+  ) {
+    const work = await mkdtemp(join(tmpdir(), 'shree-quotation-'));
+    try {
+      const logo = await embed(paths.logo, 'image/png');
+      const fonts = await quotationFontCss(paths);
+      const html = join(work, 'quote.html');
+      const pdf = join(work, 'quote.pdf');
+      await writeFile(html, makeHtml(logo, fonts), { mode: 0o600 });
+      await run(
+        executable,
+        [
+          '--headless',
+          '--disable-background-networking',
+          '--disable-component-update',
+          '--no-first-run',
+          '--disable-sync',
+          '--no-pdf-header-footer',
+          '--user-data-dir=' + join(work, 'profile'),
+          '--print-to-pdf=' + pdf,
+          pathToFileURL(html).href,
+        ],
+        { timeout: 35000, maxBuffer: 1024 * 1024 },
+      );
+      const bytes = await readFile(pdf);
+      validatePdf(bytes);
+      return bytes;
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  }
   return {
     version,
-    async render(content) {
-      const work = await mkdtemp(join(tmpdir(), 'shree-quotation-'));
-      try {
-        const logo = await embed(paths.logo, 'image/png');
-        const fonts = await quotationFontCss(paths);
-        const html = join(work, 'quote.html');
-        const pdf = join(work, 'quote.pdf');
-        await writeFile(
-          html,
-          documentHtml(content, logo, fonts + quotationCss),
-          { mode: 0o600 },
-        );
-        await run(
-          executable,
-          [
-            '--headless',
-            '--disable-background-networking',
-            '--disable-component-update',
-            '--no-first-run',
-            '--disable-sync',
-            '--no-pdf-header-footer',
-            '--user-data-dir=' + join(work, 'profile'),
-            '--print-to-pdf=' + pdf,
-            pathToFileURL(html).href,
-          ],
-          { timeout: 35000, maxBuffer: 1024 * 1024 },
-        );
-        const bytes = await readFile(pdf);
-        validatePdf(bytes);
-        return bytes;
-      } finally {
-        await rm(work, { recursive: true, force: true });
-      }
-    },
+    render: (content) =>
+      enqueue((logo, fonts) =>
+        documentHtml(content, logo, fonts + quotationCss),
+      ),
+    renderDocument: enqueue,
   };
 }
 export function validatePdf(bytes: Buffer, digest?: string) {

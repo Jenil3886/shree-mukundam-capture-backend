@@ -110,14 +110,18 @@ export async function fixture(
     });
   }
   await attach();
-  async function restart() {
+  async function restart(whileOffline?: () => Promise<void>) {
     const closed = once(server, 'close');
     server.close();
     server.closeAllConnections();
     await closed;
-    await attach();
-    server.listen(addr.port, '127.0.0.1');
-    await once(server, 'listening');
+    try {
+      await whileOffline?.();
+    } finally {
+      await attach();
+      server.listen(addr.port, '127.0.0.1');
+      await once(server, 'listening');
+    }
   }
   const cookies = new Map<string, string>();
   async function call(path: string, body?: object, role = 'owner') {

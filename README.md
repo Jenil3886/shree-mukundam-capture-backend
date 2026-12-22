@@ -2,8 +2,8 @@
 
 Use the Node.js version pinned in `.node-version`. Install dependencies in
 each of the three sibling repositories with `npm ci`. In this API repository,
-copy `.env.example` to `.env` and configure a development MongoDB replica set
-or dedicated Atlas development database. Start all three services with:
+copy `.env.example` to `.env` and start a local MongoDB replica set.
+Development defaults to loopback port 27017 and the `shree_mukundam` database. Start all three services with:
 
 ```sh
 npm run dev:stack
@@ -20,6 +20,79 @@ See the [authentication and API architecture](AUTHENTICATION-ARCHITECTURE.md)
 for local configuration, diagnostics and security boundaries. Use the
 [first-party Studio deployment guide](RENDER-SAME-ORIGIN.md) for Render build,
 environment and rollback settings.
+
+## Local sample packages
+
+**Estimates → Sample Packages** can author and manage packages for Studio Owners and
+Managers. The existing structured quotation flag controls **Use Package**. Preview and
+publishing require the quotation PDF runtime. The public portfolio reads
+`GET /api/packages?page=1` without a Studio session. Set `STUDIO_PUBLIC_PACKAGES=false` on the
+API to suppress Public variants from the catalogue, direct Public links and category
+PDFs. Explicit Link-only shares remain available until withdrawn.
+
+For local end-to-end verification, start a separate loopback MongoDB replica set
+and choose a database whose name starts with `shree_packages_local` or
+`shree_packages_test`. Package mode enables the existing local PDF renderer and
+structured estimate workflow for that database. The normal development database is
+separate. Put the artifact directory outside any frontend's static root.
+
+```sh
+export SHREE_PACKAGES_LOCAL_MONGO_URI='mongodb://127.0.0.1:27153/?replicaSet=shreePackagesIntegration'
+export SHREE_PACKAGES_LOCAL_MONGO_DB=shree_packages_local_review
+export QUOTATION_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+export QUOTATION_STORAGE_DIR='/private/tmp/shree-review-package-pdfs'
+
+# Use separate ports when the regular development stack is running.
+SHREE_PACKAGE_API_PORT=3017 SHREE_PACKAGE_STUDIO_PORT=5191 SHREE_PACKAGE_SITE_PORT=5193 \
+  npm run dev:stack -- --packages
+```
+
+Use the actual replica-set name and Chrome executable for your machine. If the port
+overrides are omitted, the launcher uses 3001 for the API, 5181 for Studio, and 5175
+for the website. It aligns both Vite proxies and backend origins automatically.
+The isolated launcher leaves Cloudinary and SMTP disconnected. The browser integration
+test provisions a disposable Owner and quotation configuration on the loopback replica
+set and removes its fixture database when finished.
+
+```sh
+IAM_TEST_MONGODB_URI="$SHREE_PACKAGES_LOCAL_MONGO_URI" \
+STUDIO_TEST_ROOT="$(cd ../shree-mukundam-studio && pwd)" \
+STUDIO_TEST_CHROME="$QUOTATION_CHROME" \
+SAMPLE_PACKAGE_ARTIFACTS="$(pwd)/../output/sample-packages-integration" \
+  node --import tsx --test tests/samplePackages.test.ts
+```
+
+Build both frontends with `VITE_API_BASE_URL=/api npm run build` before running
+the browser integration test. On a fresh isolated development database, provision
+a synthetic Owner using the command below from the API repository. It inserts into
+the example loopback database only and stops if users already exist. Store the
+generated password privately for that local workspace.
+
+```sh
+node --import tsx --input-type=module <<'JS'
+import { randomUUID } from 'node:crypto';
+import { MongoClient } from 'mongodb';
+import { hashPassword } from './server/password.ts';
+
+const mongo = await MongoClient.connect('mongodb://127.0.0.1:27153/?directConnection=true');
+try {
+  const users = mongo.db('shree_packages_local_review').collection('users');
+  if (await users.countDocuments({})) throw new Error('The isolated workspace already has users.');
+  const email = 'packages-owner@example.test';
+  const password = randomUUID() + 'Aa1!';
+  await users.insertOne({
+    _id: email, emailNormalized: email, role: 'owner', revision: 1,
+    passwordHash: await hashPassword(password), createdAt: new Date(),
+  });
+  console.log({ email, password });
+} finally {
+  await mongo.close();
+}
+JS
+```
+
+Before local publication, approve a synthetic quotation configuration in Studio
+with a contact and tax wording. Use clearly labeled sample prices and scope.
 
 ## Studio setup and accounts
 

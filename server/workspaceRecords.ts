@@ -765,6 +765,9 @@ export function workspaceRecords(
     }
     throw new WorkspaceError(404, 'Quotation lifecycle is unavailable.');
   });
+  router.use('/packages', (req, res, next) =>
+    req.app.locals.staffPackages(req, res, next),
+  );
   router.use(
     '/structured-estimates',
     structuredEstimateRoutes(collections, client),

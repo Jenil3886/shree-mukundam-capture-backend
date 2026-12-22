@@ -1289,11 +1289,11 @@ test(
     );
     if (output)
       await other.screenshot({ path: join(output, 'draft-conflict-360.png') });
-    other.once(
-      'dialog',
-      (dialog: { accept: () => Promise<void> }) => void dialog.accept(),
-    );
     await other.getByRole('button', { name: 'Load saved draft' }).click();
+    await other
+      .getByRole('dialog', { name: 'Load the saved draft?' })
+      .getByRole('button', { name: 'Load saved draft', exact: true })
+      .click();
     await saved(other);
     assert.equal(await title(other).inputValue(), 'First tab was saved');
 

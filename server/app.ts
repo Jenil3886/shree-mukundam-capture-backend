@@ -1,3 +1,4 @@
+import { samplePackageRoutes } from './samplePackageRoutes.js';
 import { addReviewIndex } from './readiness.js';
 import { reconciliation } from './reconciliation.js';
 import { bookingOperations } from './bookingOperations.js';
@@ -89,6 +90,7 @@ export async function createApp({
         'enquiries',
         'photos',
         'quotation',
+        'packages',
       ].includes(area)
         ? area
         : 'other';
@@ -235,7 +237,8 @@ export async function createApp({
         return commandJson(req, res, next);
       if (
         req.path.startsWith('/workspace/structured-estimates/') ||
-        req.path.startsWith('/workspace/quotations/')
+        req.path.startsWith('/workspace/quotations/') ||
+        /^\/workspace\/packages(?:\/|$)/.test(req.path)
       )
         return memberJson(req, res, next);
       if (/^\/workspace\/commands\/?$/i.test(req.path))
@@ -246,6 +249,13 @@ export async function createApp({
     },
     cookieParser(),
   );
+  const samplePackages = await samplePackageRoutes(
+    db,
+    auth.origin,
+    quotationRuntime,
+  );
+  app.locals.staffPackages = samplePackages.staff;
+  app.use('/api/packages', samplePackages.publicRoutes);
   app.use('/api/enquiries', websiteEnquiries(collections, auth.origin));
   app.use('/api/studio', workspace.portfolio);
   app.use('/api/workspace', workspace.router);

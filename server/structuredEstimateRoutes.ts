@@ -1,7 +1,23 @@
+import { deliveryRules, isGallery } from './packageDelivery.js';
+import {
+  requiresIndividualReview,
+  sameCapability,
+  type CapabilityApproval,
+} from './catalogueCapability.js';
+import {
+  packageSource,
+  sampleCollections,
+  type PackageSource,
+} from './samplePackageModel.js';
 import { validDefaultPaymentTerms } from './estimatePayments.js';
 import { approvedRateCard, previousStarterLabel } from './approvedRateCard.js';
-import { estimateDefaults, standardTopics } from './estimateDefaults.js';
+import {
+  estimateDefaults,
+  standardServiceRates,
+  standardTopics,
+} from './estimateDefaults.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Db, type MongoClient } from 'mongodb';
 import { z } from 'zod';
@@ -18,6 +34,7 @@ import {
   maxPaise,
   name,
   scopeSchema,
+  sampleEstimateScope,
   unique,
   validateScope,
   type Catalog,
@@ -33,6 +50,7 @@ export type StructuredVersion = {
   number: string;
   schemaVersion: 1;
   basedOn?: number;
+  sourcePackage?: PackageSource;
   savedAt: Date;
   savedBy: string;
   client: Client;
@@ -46,6 +64,9 @@ type CatalogRevision = {
   head: boolean;
   value: Catalog;
   serviceKey?: string;
+  capability?: CapabilityApproval;
+  timelineApproval?: CapabilityApproval;
+  privacyApproval?: CapabilityApproval & { reference: string };
 };
 type Receipt = {
   _id: string;
@@ -125,16 +146,23 @@ const clientSchema = z.strictObject({
 });
 const recoveryScope = z
   .string()
-  .max(80)
+  .max(136)
   .refine((value) => {
-    const [kind, first, second, ...rest] = value.split(':');
+    const [kind, first, second, sample, ...rest] = value.split(':');
     const optionalId = (part: string | undefined) =>
       part === '_' || id.safeParse(part).success;
     return (
       !rest.length &&
       (kind === 'quote'
-        ? id.safeParse(first).success && second === undefined
-        : kind === 'new' && optionalId(first) && optionalId(second))
+        ? id.safeParse(first).success &&
+          second === undefined &&
+          sample === undefined
+        : kind === 'new' &&
+          optionalId(first) &&
+          optionalId(second) &&
+          (sample === undefined ||
+            (/^.+\.[1-9]\d*$/.test(sample) &&
+              id.safeParse(sample.split('.')[0]).success)))
     );
   });
 const checkpoint = z.strictObject({
@@ -188,6 +216,7 @@ function draftView(record: DraftRecord | null) {
 }
 const saveSchema = request.extend({
   basedOn: z.int().positive().optional(),
+  sourcePackage: packageSource.optional(),
   clientId: id.optional(),
   leadId: id.optional(),
   client: clientSchema,
@@ -197,6 +226,10 @@ const saveSchema = request.extend({
 const catalogWrite = request.extend({
   value: catalogSchema,
   costReference: z.string().trim().max(500).optional(),
+  approveCapability: z.literal(true).optional(),
+  approveTimeline: z.literal(true).optional(),
+  confirmOperation: z.literal(true).optional(),
+  privacyReference: z.string().trim().min(1).max(400).optional(),
 });
 const costWrite = request.extend({ rows: costsSchema });
 const notFound = (message: string): never => {
@@ -483,7 +516,10 @@ export function structuredEstimateRoutes(
             { ...current, _id: current.id + ':' + revision, revision, value },
             { session },
           );
-          affectsStandard ||= row.included || !!service.includeByDefault;
+          affectsStandard ||= !isDeepStrictEqual(
+            standardServiceRates(service),
+            standardServiceRates(value),
+          );
         }
         if (affectsStandard) await requireRateReview(session);
         await c.workspaceAudit.insertOne(
@@ -576,7 +612,14 @@ export function structuredEstimateRoutes(
       recovery ? estimateDrafts.findOne({ _id: recovery }) : null,
     ]);
     res.json({
-      items,
+      items: items.map(
+        ({ capability, timelineApproval, privacyApproval, ...item }) => ({
+          timelineApproved: !!timelineApproval,
+          privacyApproved: !!privacyApproval,
+          ...item,
+          ...(capability && { capabilityApproved: true }),
+        }),
+      ),
       ...(authoring && { enabled: true, defaults: await estimateDefaults(c) }),
       ...(recovery && { recovery: draftView(record) }),
     });
@@ -591,6 +634,19 @@ export function structuredEstimateRoutes(
     const body = parse(catalogWrite, req.body);
     const author: Author = res.locals.workspaceActor;
     const item = body.value;
+    if (body.approveCapability) {
+      owner(author);
+      if (
+        req.path !== '/catalog' ||
+        item.kind !== 'deliverable' ||
+        item.archived ||
+        requiresIndividualReview(item) ||
+        item.defaults.deadline?.sourceId
+      )
+        invalid(
+          'This deliverable requires individual review and cannot be approved for reuse.',
+        );
+    }
     // Document defaults are available to owners even in a legacy-only workspace.
     if (
       req.path === '/defaults' &&
@@ -601,11 +657,19 @@ export function structuredEstimateRoutes(
         ))
     )
       invalid('Only document defaults can be saved here.');
-    if (item.kind === 'proposal' && item.paymentTerms?.length && !validDefaultPaymentTerms(item.paymentTerms))
-      invalid('Default payment milestones must total 100% and have unique IDs.');
+    if (
+      item.kind === 'proposal' &&
+      item.paymentTerms?.length &&
+      !validDefaultPaymentTerms(item.paymentTerms)
+    )
+      invalid(
+        'Default payment milestones must total 100% and have unique IDs.',
+      );
     if (item.kind === 'proposal' && item.approvedStandard) {
       if (!validDefaultPaymentTerms(item.paymentTerms))
-        invalid('Configure default payment milestones with triggers that total 100% before approval.');
+        invalid(
+          'Configure default payment milestones with triggers that total 100% before approval.',
+        );
       if (
         item.preset !== 'Studio default' ||
         standardTopics.some(
@@ -678,9 +742,15 @@ export function structuredEstimateRoutes(
           ))
         )
           conflict('Edit or archive the existing studio default first.');
-        if (item.kind === 'proposal' && item.paymentTerms?.length && !validDefaultPaymentTerms(item.paymentTerms))
-      invalid('Default payment milestones must total 100% and have unique IDs.');
-    if (item.kind === 'proposal' && item.approvedStandard) {
+        if (
+          item.kind === 'proposal' &&
+          item.paymentTerms?.length &&
+          !validDefaultPaymentTerms(item.paymentTerms)
+        )
+          invalid(
+            'Default payment milestones must total 100% and have unique IDs.',
+          );
+        if (item.kind === 'proposal' && item.approvedStandard) {
           const readiness = await estimateDefaults(c, session);
           if (
             !readiness.requirements.find(
@@ -718,6 +788,58 @@ export function structuredEstimateRoutes(
           if (others.some((row) => serviceKey(row.value) === uniqueService))
             conflict('A service with this name and category already exists.');
         }
+        const attestation = { by: author.accountId, at: new Date() };
+        const unchanged = current && isDeepStrictEqual(current.value, item);
+        const privacyApproval =
+          body.confirmOperation &&
+          body.privacyReference &&
+          isGallery(item.name) &&
+          item.availability === 'available' &&
+          !item.archived
+            ? { ...attestation, reference: body.privacyReference }
+            : unchanged
+              ? current.privacyApproval
+              : undefined;
+        if (
+          isGallery(item.name) &&
+          !item.archived &&
+          item.availability === 'available' &&
+          !privacyApproval
+        )
+          invalid(
+            'Confirm gallery operation and provide a privacy review reference before activation.',
+          );
+        const deadline = item.kind === 'deliverable' && item.defaults.deadline;
+        if (
+          body.approveTimeline &&
+          (!deadline ||
+            !['event-end', 'selections', 'approval'].includes(
+              deadline.anchor,
+            ) ||
+            deadline.date ||
+            deadline.sourceId ||
+            deadline.days === undefined ||
+            deadline.days < 0 ||
+            item.archived)
+        )
+          invalid(
+            'Choose a reusable delivery timeline with a day count before approval.',
+          );
+        const timelineApproval = body.approveTimeline
+          ? attestation
+          : current?.value.kind === 'deliverable' &&
+              current.value.name === item.name &&
+              !item.archived &&
+              isDeepStrictEqual(current.value.defaults.deadline, deadline)
+            ? current.timelineApproval
+            : undefined;
+        const capability =
+          !item.archived &&
+          (body.approveCapability
+            ? { by: author.accountId, at: new Date() }
+            : current?.capability && sameCapability(current.value, item)
+              ? current.capability
+              : undefined);
         const revision = body.revision + 1;
         if (current)
           await estimateCatalog.updateOne(
@@ -733,17 +855,30 @@ export function structuredEstimateRoutes(
             head: true,
             value: item,
             ...(uniqueService && { serviceKey: uniqueService }),
+            ...(capability && { capability }),
+            ...(privacyApproval && { privacyApproval }),
+            ...(timelineApproval && { timelineApproval }),
           },
           { session },
         );
-        if (
-          item.kind === 'service' &&
-          ((!item.archived && item.includeByDefault) ||
-            (current?.value.kind === 'service' &&
-              !current.value.archived &&
-              current.value.includeByDefault))
-        )
-          await requireRateReview(session);
+        if (item.kind === 'service') {
+          const before = standardServiceRates(current?.value);
+          const after = standardServiceRates(item);
+          const previousOrder =
+            current?.value.kind === 'service'
+              ? (current.value.displayOrder ?? 0)
+              : 0;
+          if (
+            (!isDeepStrictEqual(before, after) &&
+              !(
+                item.availability &&
+                item.availability !== 'available' &&
+                !item.archived
+              )) ||
+            (after.length && previousOrder !== (item.displayOrder ?? 0))
+          )
+            await requireRateReview(session);
+        }
         if (body.costReference !== undefined && item.kind === 'service')
           await estimateCostPlans.updateOne(
             { _id: 'catalog:' + key },
@@ -756,7 +891,9 @@ export function structuredEstimateRoutes(
           {
             actor: author.email,
             category: 'business',
-            action: 'structuredEstimate.catalogSaved',
+            action: body.approveCapability
+              ? 'structuredEstimate.capabilityApproved'
+              : 'structuredEstimate.catalogSaved',
             operationId: body.requestId,
             target: key,
             timestamp: new Date(),
@@ -820,6 +957,8 @@ export function structuredEstimateRoutes(
   router.post('/versions', async (req, res) => {
     const body = parse(saveSchema, req.body);
     const author: Author = res.locals.workspaceActor;
+    if (body.sourcePackage && body.id)
+      invalid('Package provenance is set when creating a new estimate.');
     if (body.draft) draftKey(author, body.draft.owner, body.draft.scope);
     const key = body.id ?? randomUUID();
     const estimate = body.estimate;
@@ -828,14 +967,30 @@ export function structuredEstimateRoutes(
       invalid('Explain what changed in this revision.');
     res.json(
       await write('version', body, author, async (session) => {
-        if (!body.id && !estimate.milestones.length) {
+        if (!body.id && !body.sourcePackage && !estimate.milestones.length) {
           const { approvedPaymentTerms } = await estimateDefaults(c, session);
           if (approvedPaymentTerms)
-            estimate.milestones = approvedPaymentTerms.map(term => ({
-              id: randomUUID(), name: term.name, mode: 'percentage',
-              value: term.value, due: { anchor: term.paymentTrigger },
+            estimate.milestones = approvedPaymentTerms.map((term) => ({
+              id: randomUUID(),
+              name: term.name,
+              mode: 'percentage',
+              value: term.value,
+              due: { anchor: term.paymentTrigger },
             }));
         }
+        const rules = await deliveryRules(c, session);
+        const unavailable = rules.checkEstimate(estimate, true);
+        for (const item of estimate.deliverables) {
+          if (!item.timelineOverride && !item.deadline && item.master) {
+            const approved = rules.approvedDeadline(item);
+            if (approved) item.deadline = approved;
+          }
+        }
+        if (unavailable)
+          invalid(
+            'Remove the unavailable service from this estimate: ' +
+              unavailable.name,
+          );
         const totals = validateScope(estimate);
         if (body.draft) {
           const recoveryKey = draftKey(
@@ -846,7 +1001,11 @@ export function structuredEstimateRoutes(
           const allowed = body.id
             ? body.draft.scope === 'quote:' + body.id
             : body.draft.scope.startsWith('new:') &&
-              body.draft.scope.split(':')[1] === (body.leadId ?? '_');
+              body.draft.scope.split(':')[1] === (body.leadId ?? '_') &&
+              body.draft.scope.split(':')[3] ===
+                (body.sourcePackage
+                  ? body.sourcePackage.id + '.' + body.sourcePackage.version
+                  : undefined);
           if (!allowed) invalid('The draft does not match this estimate.');
           const consumed = await estimateDrafts.updateOne(
             {
@@ -909,10 +1068,27 @@ export function structuredEstimateRoutes(
             : prior;
         if (body.basedOn && !basedOn)
           notFound('The source estimate revision is unavailable.');
+        const sourcePackage = prior?.sourcePackage ?? body.sourcePackage;
+        const sample =
+          body.sourcePackage &&
+          (await sampleCollections(
+            mongo.db(estimateVersions.dbName),
+          ).packageVersions.findOne(
+            { _id: body.sourcePackage.id + ':' + body.sourcePackage.version },
+            { session },
+          ));
+        if (body.sourcePackage && !sample)
+          notFound('The source package version is unavailable.');
+        const sourceScope = sample ? sample.data.scope : undefined;
+        const approvedSample =
+          sample && sample.publishedAt && !sample.withdrawn
+            ? sample.data.scope
+            : undefined;
         const references = new Map<string, Catalog>();
         const retainedReferences = new Set([
           ...scopeReferences(prior?.estimate),
           ...scopeReferences(basedOn?.estimate),
+          ...scopeReferences(sourceScope && sampleEstimateScope(sourceScope)),
         ]);
         async function master(
           link: { id: string; revision: number },
@@ -942,6 +1118,8 @@ export function structuredEstimateRoutes(
               (v) => v?.estimate.proposal?.photos.map((p) => p.jpeg) ?? [],
             ),
           );
+          for (const photo of approvedSample?.proposal?.photos ?? [])
+            approved.add(photo.jpeg);
           if (estimate.proposal?.photos.length) {
             const templates = await estimateCatalog
               .find(
@@ -996,6 +1174,16 @@ export function structuredEstimateRoutes(
           if (line.variantId && !variant)
             invalid('Select an available service variant.');
           const standard = variant || catalog;
+          const existing =
+            basedOn?.estimate.lines.find((item) => item.id === line.id) ??
+            approvedSample?.lines.find((item) => item.id === line.id);
+          const retained =
+            existing?.master?.id === line.master.id &&
+            existing?.master?.revision === line.master.revision &&
+            existing?.variantId === line.variantId &&
+            existing?.unitPaise === line.unitPaise &&
+            existing?.unit === line.unit &&
+            existing?.overrideReason === line.overrideReason;
           if (
             author.role !== 'owner' &&
             line.photo &&
@@ -1013,16 +1201,6 @@ export function structuredEstimateRoutes(
             line.unitPaise === standard.unitPaise
           )
             continue;
-          const existing = basedOn?.estimate.lines.find(
-            (item) => item.id === line.id,
-          );
-          const retained =
-            existing?.master?.id === line.master.id &&
-            existing?.master?.revision === line.master.revision &&
-            existing?.variantId === line.variantId &&
-            existing?.unitPaise === line.unitPaise &&
-            existing?.unit === line.unit &&
-            existing?.overrideReason === line.overrideReason;
           if (!retained) {
             owner(author);
             if (!line.overrideReason)
@@ -1081,6 +1259,7 @@ export function structuredEstimateRoutes(
             number,
             schemaVersion: 1,
             ...(body.basedOn && { basedOn: body.basedOn }),
+            ...(sourcePackage && { sourcePackage }),
             client,
             estimate,
             totals,
