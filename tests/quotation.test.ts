@@ -446,6 +446,24 @@ test(
     await f.staff('issue', quotationInput(id), 403, 'manager');
     const portraitInput = quotationInput(id);
     const preview = await f.staff('preview', portraitInput);
+    assert.equal(preview.outputs[0].deadline, '');
+    assert.doesNotMatch(
+      preview.previewHtml,
+      /14 days after the last event ends/,
+    );
+    const promisedId = await f.save({
+      ...portrait(),
+      showDeliveryTimelines: true,
+      deliveryNotes: 'Please bring your drive.',
+    });
+    const promisedInput = quotationInput(promisedId);
+    await f.staff('issue', promisedInput, 422);
+    const promised = await f.staff('preview', {
+      ...promisedInput,
+      deliveryTimelinesConfirmed: true,
+    });
+    assert.match(promised.previewHtml, /14 days after the last event ends/);
+    assert.match(promised.previewHtml, /Please bring your drive\./);
     assert.match(preview.previewHtml, /Additional Services &amp; Charges/);
     assert.doesNotMatch(
       preview.previewHtml,

@@ -1,3 +1,4 @@
+import { deliveryRules } from './packageDelivery.js';
 import { errorDetails, serviceLog } from './serviceLog.js';
 import {
   claimNumber,
@@ -482,6 +483,12 @@ export function quotationService(
     const key = issueKey(input.quoteId, input.version);
     const source = await c.estimateVersions.findOne({ _id: key });
     if (!source) return error(404, 'Structured revision not found.');
+    const unavailable = (await deliveryRules(c)).checkEstimate(source.estimate);
+    if (unavailable)
+      return error(
+        422,
+        'Remove the unavailable service from the estimate: ' + unavailable.name,
+      );
     return {
       checks: commercialReview(source.estimate),
       ...prepareQuotation(
@@ -557,12 +564,33 @@ export function quotationService(
         const issuedOn = now();
         const existingNumber = quote.number || source.number;
         await prepareDocumentSequences(c, workspace.data, session);
-        const number = existingNumber || nextSeriesNumber(workspace.data, 'estimate');
+        const number =
+          existingNumber || nextSeriesNumber(workspace.data, 'estimate');
         if (!existingNumber)
-          await claimNumber(c, session, 'estimate', number, 'estimate:' + quote.id, documentDay(issuedOn));
+          await claimNumber(
+            c,
+            session,
+            'estimate',
+            number,
+            'estimate:' + quote.id,
+            documentDay(issuedOn),
+          );
         quote.number = number;
         if (!source.number)
-          await c.estimateVersions.updateOne({ _id: key }, { $set: { number } }, { session });
+          await c.estimateVersions.updateOne(
+            { _id: key },
+            { $set: { number } },
+            { session },
+          );
+        const unavailable = (await deliveryRules(c, session)).checkEstimate(
+          source.estimate,
+        );
+        if (unavailable)
+          return error(
+            422,
+            'Remove the unavailable service from the estimate: ' +
+              unavailable.name,
+          );
         const content = prepareQuotation(
           { ...source, number },
           input,
@@ -601,7 +629,9 @@ export function quotationService(
             $inc: { revision: 1 },
             $set: {
               'data.quotes': workspace.data.quotes,
-              ...(workspace.data.documentSequences && { 'data.documentSequences': workspace.data.documentSequences }),
+              ...(workspace.data.documentSequences && {
+                'data.documentSequences': workspace.data.documentSequences,
+              }),
             },
           },
           { session },
@@ -714,14 +744,22 @@ export function quotationService(
   }
   function filename(content: Issue['content']) {
     return documentFilename({
-      type: 'Quotation', number: content.number, revision: content.revision,
-      date: documentDay(new Date(content.issuedAt)), name: content.client.name,
+      type: 'Quotation',
+      number: content.number,
+      revision: content.revision,
+      date: documentDay(new Date(content.issuedAt)),
+      name: content.client.name,
     });
   }
   async function archive(actor: Actor, quoteId: string, version: number) {
     await allowed(actor);
     const doc = await issueFor(issueKey(quoteId, version));
-    return { ...(await pdf(doc._id)), number: doc.content.number, version, filename: filename(doc.content) };
+    return {
+      ...(await pdf(doc._id)),
+      number: doc.content.number,
+      version,
+      filename: filename(doc.content),
+    };
   }
   async function states() {
     const controls = await c.quoteControls

@@ -1,4 +1,7 @@
-import { claimNewDocuments, prepareDocumentSequences } from './documentNumbers.js';
+import {
+  claimNewDocuments,
+  prepareDocumentSequences,
+} from './documentNumbers.js';
 import { approvals, binding } from './reconciliation.js';
 import { Router } from 'express';
 import { randomUUID as uid } from 'node:crypto';
@@ -6,7 +9,7 @@ import { z } from 'zod';
 import type { Db } from 'mongodb';
 import type { StudioCollections } from './database.js';
 import { WorkspaceError } from './workspaceCommands.js';
-import { canonical, checksum } from './quotationContent.js';
+import { canonical, checksum, describeDue } from './quotationContent.js';
 import type { QuotationService, Actor } from './quotationService.js';
 import type { QuotationRuntime } from './quotationArtifacts.js';
 import {
@@ -601,6 +604,10 @@ export async function bookingOperations(
             })),
             outputs: q.outputs.map((o, i) => ({
               ...o,
+              deadline: describeDue(
+                estimate.deliverables[i].deadline!,
+                estimate,
+              ),
               id: estimate.deliverables[i].id,
               anchor: estimate.deliverables[i].deadline!.anchor,
               work: job?.outputs[i].workflow,
@@ -906,7 +913,7 @@ export async function bookingOperations(
               instructions: [
                 o.deliveryMethod,
                 o.dependencies,
-                q.outputs[i].deadline,
+                describeDue(o.deadline!, estimate),
                 o.description,
                 q.outputs[i].scope,
                 o.editingStyle,
@@ -1112,7 +1119,9 @@ export async function bookingOperations(
             actor: actor.email,
             category: 'business',
             action: 'operations.' + a.type,
-            documentNumber: d.documents.slice(beforeDocuments.documents.length).at(-1)?.number,
+            documentNumber: d.documents
+              .slice(beforeDocuments.documents.length)
+              .at(-1)?.number,
             target: key,
             projectId: state.bookingId,
             operationId: requestId,

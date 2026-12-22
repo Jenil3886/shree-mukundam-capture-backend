@@ -1,9 +1,11 @@
+import { isGallery } from './packageDelivery.js';
 import { rateCardNotice } from './approvedRateCard.js';
 import type { ClientSession } from 'mongodb';
 import type { StudioCollections } from './database.js';
 import type { QuoteConfiguration } from './quotationContent.js';
 import { validDefaultPaymentTerms } from './estimatePayments.js';
 import { WorkspaceError } from './workspaceCommands.js';
+import type { Catalog } from './structuredEstimate.js';
 
 export const standardTopics = [
   'Booking and payment',
@@ -29,6 +31,35 @@ export function covers(topic: string) {
   return Object.values(coveredTopics).some((names) => names.includes(topic));
 }
 
+export function standardServiceRates(value?: Catalog) {
+  if (
+    value?.kind !== 'service' ||
+    (isGallery(value.name) && value.availability !== 'available') ||
+    (value.availability && value.availability !== 'available') ||
+    value.archived ||
+    !value.includeByDefault
+  )
+    return [];
+  return (value.variants.length ? value.variants : [undefined]).map(
+    (variant) => {
+      const source = variant ?? value;
+      return {
+        category: value.category || 'Other services',
+        name: variant ? value.name + ' · ' + variant.name : value.name,
+        details: [
+          value.clientDescription,
+          value.details,
+          variant?.specifications,
+          variant?.duration || value.duration,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        unit: !variant && value.hideRateUnit ? '' : source.unit,
+        price: source.onRequest ? null : source.unitPaise,
+      };
+    },
+  );
+}
 export async function estimateDefaults(
   c: StudioCollections,
   session?: ClientSession,
@@ -50,7 +81,8 @@ export async function estimateDefaults(
   const presets = rows.filter((r) => r.value.kind === 'proposal');
   const record = presets[0]?.value;
   const proposal = record?.kind === 'proposal' ? record.proposal : undefined;
-  const paymentTerms = record?.kind === 'proposal' ? record.paymentTerms : undefined;
+  const paymentTerms =
+    record?.kind === 'proposal' ? record.paymentTerms : undefined;
   const paymentReady = validDefaultPaymentTerms(paymentTerms);
   const missing: string[] = [];
   if (!paymentReady) missing.push('Default payment milestones');
@@ -71,37 +103,35 @@ export async function estimateDefaults(
     // approved general conditions and render the schedule from the revision.
     return {
       heading,
-      text: heading === 'Booking and payment'
-        ? text.split(/\r?\n/).filter((line) =>
-            !/\d+(?:\.\d+)?\s*%.*(?:payment|advance|payable|final delivery|remaining)/i.test(line) &&
-            !/(?:payment|advance|payable|final delivery|remaining).*\d+(?:\.\d+)?\s*%/i.test(line),
-          ).join('\n').trim() || (text ? 'Payment is due according to the milestones in this quotation.' : '')
-        : text,
+      text:
+        heading === 'Booking and payment'
+          ? text
+              .split(/\r?\n/)
+              .filter(
+                (line) =>
+                  !/\d+(?:\.\d+)?\s*%.*(?:payment|advance|payable|final delivery|remaining)/i.test(
+                    line,
+                  ) &&
+                  !/(?:payment|advance|payable|final delivery|remaining).*\d+(?:\.\d+)?\s*%/i.test(
+                    line,
+                  ),
+              )
+              .join('\n')
+              .trim() ||
+            (text
+              ? 'Payment is due according to the milestones in this quotation.'
+              : '')
+          : text,
     };
   });
-  const rates = rows.flatMap(({ value: v }) => {
-    if (v.kind !== 'service') return [];
-    return (v.variants.length ? v.variants : [undefined]).map((variant) => {
-      const source = variant ?? v;
-      const name = variant ? v.name + ' · ' + variant.name : v.name;
-      if (!source.onRequest && !source.unitPaise)
-        missing.push('Price or price on request for ' + name);
-      return {
-        category: v.category || 'Other services',
-        name,
-        details: [
-          v.clientDescription,
-          v.details,
-          variant?.specifications,
-          variant?.duration || v.duration,
-        ]
-          .filter(Boolean)
-          .join(' · '),
-        unit: !variant && v.hideRateUnit ? '' : source.unit,
-        price: source.onRequest ? null : source.unitPaise,
-      };
-    });
-  });
+  const rates = rows.flatMap(({ value, privacyApproval }) =>
+    isGallery(value.name) && !privacyApproval
+      ? []
+      : standardServiceRates(value),
+  );
+  for (const rate of rates)
+    if (rate.price === 0)
+      missing.push('Price or price on request for ' + rate.name);
   if (!rates.length) missing.push('Additional services rate card');
   const standard = {
     rates,
@@ -124,7 +154,10 @@ export async function estimateDefaults(
     },
   ];
   const approvedPaymentTerms =
-    presets.length === 1 && record?.kind === 'proposal' && record.approvedStandard && paymentReady
+    presets.length === 1 &&
+    record?.kind === 'proposal' &&
+    record.approvedStandard &&
+    paymentReady
       ? paymentTerms
       : undefined;
   return { standard, missing, requirements, approvedPaymentTerms };
