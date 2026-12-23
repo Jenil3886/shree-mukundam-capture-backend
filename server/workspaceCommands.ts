@@ -314,6 +314,8 @@ function bookingFor(data: StudioData, id: string) {
     'Booking not found.',
   );
 }
+export const phoneKey = (phone: string) =>
+  phone.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
 function clientFor(data: StudioData, id: string) {
   return existing(
     data.clients.find((c) => c.id === id),
@@ -475,8 +477,6 @@ export function applyCommand(
         const clientId =
           q?.clientId ?? lead?.clientId ?? command.clientId ?? uid();
         const c: Client = { id: clientId, ...command.client };
-        const phoneKey = (phone: string) =>
-          phone.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
         const phone = phoneKey(c.phone);
         if (!q && !lead && !command.clientId && phone &&
           next.clients.some((other) => phoneKey(other.phone) === phone))
@@ -917,7 +917,34 @@ export function applyCommand(
 }
 
 export function viewFor(data: StudioData, actor: Actor): StudioData {
-  if (actor.role === 'owner' || actor.role === 'manager') return data;
+  if (actor.role === 'owner' || actor.role === 'manager') {
+    const {
+      clients,
+      leads,
+      quotes,
+      bookings,
+      shoots,
+      payments,
+      expenses,
+      documents,
+      settings,
+      finance,
+      documentSequences,
+    } = data;
+    return {
+      clients,
+      leads,
+      quotes,
+      bookings,
+      shoots,
+      payments,
+      expenses,
+      documents,
+      settings,
+      finance,
+      documentSequences,
+    };
+  }
   if (actor.role === 'portfolio-editor') return blankWorkspace();
   const name = data.settings.team.find(
     (member) => member.id === actor.memberId && member.role === 'Editor',

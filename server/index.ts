@@ -1,3 +1,4 @@
+import { studioEmail } from './invitation.js';
 import { randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,6 +12,7 @@ import { mountHostedFrontends } from './hostedFrontends.js';
 import { errorDetails, serviceLog } from './serviceLog.js';
 import { cloudinaryStorage } from './services/cloudinary.js';
 import { isValidEmail, normalizeEmail } from './password.js';
+import { localAccessMailbox } from './localAccessMailbox.js';
 
 // Let fatal exceptions terminate the process so the supervisor can replace it.
 process.on('uncaughtExceptionMonitor', (error, origin) => {
@@ -58,13 +60,17 @@ const studioOrigin = configuredOrigin(
   'STUDIO_ORIGIN',
   production ? undefined : 'http://localhost:5181',
 );
+if (env.STUDIO_APP_URL && configuredOrigin('STUDIO_APP_URL') !== studioOrigin)
+  throw new Error('STUDIO_APP_URL must match STUDIO_ORIGIN.');
+if (env.INITIAL_ADMIN_EMAIL && !env.STUDIO_APP_URL)
+  throw new Error('Set STUDIO_APP_URL before owner initialization.');
 // Development ignores hosted database credentials. The package stack can opt into a separate loopback database.
 const packageMongoUri = production
   ? undefined
-  : env.SHREE_PACKAGES_LOCAL_MONGO_URI;
+  : env.SHREE_PACKAGES_LOCAL_MONGO_URI || undefined;
 const packageDatabase = production
   ? undefined
-  : env.SHREE_PACKAGES_LOCAL_MONGO_DB;
+  : env.SHREE_PACKAGES_LOCAL_MONGO_DB || undefined;
 if (
   (packageMongoUri || packageDatabase) &&
   (!/^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+\/(?:\?[^#]*)?$/.test(
@@ -78,12 +84,27 @@ if (
     'Use a dedicated loopback MongoDB database for local packages.',
   );
 }
+const managedMongoPort = production
+  ? undefined
+  : env.SHREE_DEV_MONGO_PORT || undefined;
+if (
+  managedMongoPort !== undefined &&
+  (!/^\d+$/.test(managedMongoPort) ||
+    Number(managedMongoPort) < 1 ||
+    Number(managedMongoPort) > 65535 ||
+    packageMongoUri)
+)
+  throw new Error('Invalid managed local MongoDB port.');
 const mongoUri = production
   ? required('MONGODB_URI')
-  : (packageMongoUri ?? 'mongodb://127.0.0.1:27017/?directConnection=true');
+  : (packageMongoUri ??
+    'mongodb://127.0.0.1:' +
+      (managedMongoPort ?? '27017') +
+      '/?directConnection=true');
 const databaseName = production
   ? required('MONGODB_DB')
-  : (packageDatabase ?? 'shree_mukundam');
+  : (packageDatabase ??
+    (managedMongoPort ? 'shree_local_development' : 'shree_mukundam'));
 if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
   throw new Error('MONGODB_URI must use mongodb:// or mongodb+srv://.');
 }
@@ -156,8 +177,21 @@ const storage =
       })
     : undefined;
 
+const mailboxDirectory = env.SHREE_DEV_MAIL_DIR?.trim();
+if (
+  mailboxDirectory &&
+  (production ||
+    !managedMongoPort ||
+    !['localhost', '127.0.0.1'].includes(new URL(studioOrigin).hostname))
+)
+  throw new Error(
+    'Local access mail requires the managed development database and a loopback Studio origin.',
+  );
+const localMailbox = mailboxDirectory
+  ? localAccessMailbox(mailboxDirectory)
+  : undefined;
 if (!storage) console.warn('Portfolio photo uploads require Cloudinary.');
-if (!smtp || !emailFrom)
+if (!localMailbox && (!smtp || !emailFrom))
   console.warn('Studio setup and password recovery require SMTP.');
 
 const hostedFrontendRoot = env.HOSTED_FRONTENDS_DIR?.trim();
@@ -172,6 +206,7 @@ if (hostedFrontends && sameSite !== 'lax') {
   throw new Error('Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.');
 }
 const client = new MongoClient(mongoUri, {
+  ...(!production && { directConnection: true }),
   serverSelectionTimeoutMS: 5_000,
   connectTimeoutMS: 5_000,
   maxPoolSize: 20,
@@ -294,13 +329,23 @@ async function initialize() {
     });
     startup.signal.throwIfAborted();
 
+    if (!production) {
+      phase = 'mongo.replica-set';
+      const hello = await client.db('admin').command({ hello: 1 });
+      if (!hello.setName || !hello.isWritablePrimary)
+        throw new Error('Studio requires a writable MongoDB replica set.');
+    }
+
     phase = 'app.initialize';
+    await localMailbox?.verify();
     app = await createApp({
       db: client.db(databaseName),
       workspaceAccess: {
         adminEmails,
+        initialAdminEmail: env.INITIAL_ADMIN_EMAIL,
         mail:
-          smtp && emailFrom
+          localMailbox ??
+          (smtp && emailFrom
             ? {
                 verify: () => smtp.verify(),
                 async send(email, subject, text) {
@@ -309,12 +354,13 @@ async function initialize() {
                     to: email,
                     subject,
                     text,
+                    html: studioEmail(subject, text),
                   });
                   if (!result.accepted.length)
                     throw new Error('SMTP did not accept the recipient.');
                 },
               }
-            : undefined,
+            : undefined),
       },
       auth: {
         origin,

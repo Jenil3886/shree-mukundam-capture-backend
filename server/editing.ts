@@ -10,8 +10,29 @@ import type { Booking, Delivery, StudioData } from './workspaceModel.js';
 import { WorkspaceError, blankWorkspace } from './workspaceCommands.js';
 import { hasPermission } from './permissions.js';
 
-const day = () =>
-  new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+export const editingProjection = {
+  'data.bookings.id': 1,
+  'data.bookings.estimateId': 1,
+  'data.bookings.version': 1,
+  'data.bookings.clientId': 1,
+  'data.bookings.orderId': 1,
+  'data.bookings.events.name': 1,
+  'data.bookings.acceptedOn': 1,
+  'data.bookings.date': 1,
+  'data.bookings.status': 1,
+  'data.bookings.deliverables': 1,
+  'data.quotes.id': 1,
+  'data.quotes.versions.number': 1,
+  'data.quotes.versions.deliverableSelections': 1,
+  'data.clients.id': 1,
+  'data.clients.name': 1,
+  'data.documents.id': 1,
+  'data.documents.number': 1,
+};
+const studioDate = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+});
+const day = () => studioDate.format(new Date());
 const id = z.uuid(),
   short = z.string().trim().min(1).max(160),
   text = z.string().trim().max(2000),
@@ -255,9 +276,20 @@ const newOutput = (s: z.infer<typeof spec>): Output => ({
   ],
   batches: [],
 });
-export function linkedJob(data: StudioData, b: Booking): EditingJob {
-  const quote = data.quotes
-    .find((q) => q.id === b.estimateId)
+function jobLookups(data: StudioData) {
+  return {
+    quotes: new Map(data.quotes.map((q) => [q.id, q])),
+    names: new Map(data.clients.map((c) => [c.id, c.name])),
+    orders: new Map(data.documents.map((d) => [d.id, d.number])),
+  };
+}
+export function linkedJob(
+  data: StudioData,
+  b: Booking,
+  index = jobLookups(data),
+): EditingJob {
+  const quote = index.quotes
+    .get(b.estimateId)
     ?.versions.find((v) => v.number === b.version);
   const key = createHash('sha256')
     .update('editing/' + b.id)
@@ -269,11 +301,9 @@ export function linkedJob(data: StudioData, b: Booking): EditingJob {
     clientId: b.clientId,
     bookingId: b.id,
     name:
-      (data.clients.find((c) => c.id === b.clientId)?.name || 'Booking') +
+      (index.names.get(b.clientId) || 'Booking') +
       ' · ' +
-      (data.documents.find((d) => d.id === b.orderId)?.number ||
-        b.events[0]?.name ||
-        'Booking'),
+      (index.orders.get(b.orderId) || b.events[0]?.name || 'Booking'),
     brief: '',
     priority: 'Normal',
     external: '',
@@ -362,9 +392,11 @@ export function describe(
   data: StudioData,
   tasks: Assignment[],
   editor?: string,
+  names?: Map<string, string>,
 ) {
   const rows = tasks.filter(
     (a) =>
+      a.scope.kind === 'editing' &&
       a.scope.projectId === j._id &&
       (!editor || (a.memberId === editor && active(a))),
   );
@@ -375,13 +407,32 @@ export function describe(
       if (!editor) return { ...o, ...info };
       const own = rows.filter((a) => a.scope.eventId === o.id);
       return {
-        ...o,
+        id: o.id,
+        name: o.name,
+        service: o.service,
+        unit: o.unit,
+        duration: o.duration,
+        pages: o.pages,
+        size: o.size,
+        start: o.start,
+        due: o.due,
+        instructions: o.instructions,
+        source: o.source,
+        reference: o.reference,
+        workflow: o.workflow,
         legacy: undefined,
         selected: undefined,
         batches: [],
         files: o.files
           .filter((f) => ['Reference', 'Source'].includes(f.kind))
-          .map((f) => ({ ...f, by: '' })),
+          .map(({ kind, url, label, received, expiry }) => ({
+            kind,
+            url,
+            label,
+            received,
+            expiry,
+            by: '',
+          })),
         ...info,
         free: 0,
         delivered: 0,
@@ -425,20 +476,30 @@ export function describe(
       .filter(Boolean)
       .sort()[0] || '';
   return {
-    ...j,
-    amount: j.amount ?? undefined,
-    ...(editor && {
-      amount: undefined,
-      brief: '',
-      external: '',
-      clientId: '',
-      bookingId: undefined,
-      history: [],
-      repeat: undefined,
-    }),
+    ...(editor
+      ? {
+          _id: j._id,
+          ref: j.ref,
+          name: j.name,
+          priority: j.priority,
+          due: j.due,
+          created: j.created,
+          revision: j.revision,
+          state: j.state,
+          amount: undefined,
+          brief: '',
+          external: '',
+          clientId: '',
+          bookingId: undefined,
+          history: [],
+          repeat: undefined,
+        }
+      : { ...j, amount: j.amount ?? undefined }),
     client: editor
       ? ''
-      : data.clients.find((c) => c.id === j.clientId)?.name || '',
+      : (names
+          ? names.get(j.clientId)
+          : data.clients.find((c) => c.id === j.clientId)?.name) || '',
     outputs,
     stage,
     nextDue: due,
@@ -452,7 +513,31 @@ export function describe(
     quantity: sum(outputs.map((o) => o.quantity)),
     tasks: editor
       ? rows.map((a) => ({
-          ...a,
+          _id: a._id,
+          revision: a.revision,
+          scope: {
+            kind: 'editing' as const,
+            projectId: a.scope.projectId,
+            eventId: a.scope.eventId!,
+          },
+          project: a.project,
+          role: a.role,
+          leadMinutes: a.leadMinutes,
+          responsibilities: a.responsibilities,
+          memberId: a.memberId,
+          memberName: a.memberName,
+          status: a.status,
+          intervals: [],
+          editing: a.editing && {
+            name: a.editing.name,
+            unit: a.editing.unit,
+            quantity: a.editing.quantity,
+            due: a.editing.due,
+            batch: a.editing.batch,
+            submitted: a.editing.submitted,
+            accepted: a.editing.accepted,
+            preview: a.editing.preview,
+          },
           history: [],
           notes: '',
           previousId: undefined,
@@ -461,12 +546,13 @@ export function describe(
   };
 }
 export function jobsFor(data: StudioData, stored: EditingJob[]) {
+  const index = jobLookups(data);
   const keys = new Set(stored.map((j) => j.bookingId));
   return [
     ...stored,
     ...data.bookings
       .filter((b) => !keys.has(b.id))
-      .map((b) => linkedJob(data, b)),
+      .map((b) => linkedJob(data, b, index)),
   ];
 }
 function record(
@@ -1072,18 +1158,19 @@ export function editingRoutes(c: StudioCollections, client: MongoClient) {
   router.get(['/', '/:id'], async (req, res) => {
     const { role, memberId } = res.locals.workspaceActor;
     const editor = role === 'editor' ? memberId : undefined;
+    const month = req.query.month;
+    if (
+      req.params.id === 'calendar' &&
+      month !== undefined &&
+      (typeof month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+    )
+      return res.sendStatus(400);
     const single = !!req.params.id && req.params.id !== 'calendar';
     const [workspace, stored, tasks] = await Promise.all([
       c.workspaceData.findOne(
         { _id: 'studio' },
         {
-          projection: {
-            'data.bookings': 1,
-            'data.quotes': 1,
-            'data.clients': 1,
-            'data.documents.id': 1,
-            'data.documents.number': 1,
-          },
+          projection: editingProjection,
         },
       ),
       c.editingJobs
@@ -1110,9 +1197,10 @@ export function editingRoutes(c: StudioCollections, client: MongoClient) {
       group.push(a);
       grouped.set(id, group);
     }
+    const names = new Map(data.clients.map((c) => [c.id, c.name]));
     const all = jobsFor(data, stored)
       .filter((j) => !single || j._id === req.params.id)
-      .map((j) => describe(j, data, grouped.get(j._id) || [], editor))
+      .map((j) => describe(j, data, grouped.get(j._id) || [], editor, names))
       .filter((j) => !editor || (j.tasks.length && j.state !== 'Cancelled'));
     if (req.params.id === 'calendar' && !editor) {
       const deadlines = all
@@ -1158,11 +1246,31 @@ export function editingRoutes(c: StudioCollections, client: MongoClient) {
               ]
             : []),
         ]);
-      res.json({ deadlines });
+      res.json({
+        deadlines: month
+          ? deadlines.filter((d) => d.due?.startsWith(String(month)))
+          : deadlines,
+      });
       return;
     }
     if (req.params.id) {
-      res.json(requireValue(all.find((j) => j._id === req.params.id)));
+      const job = requireValue(all.find((j) => j._id === req.params.id));
+      const b =
+        !editor && job.bookingId
+          ? data.bookings.find((b) => b.id === job.bookingId)
+          : undefined;
+      res.json({
+        ...job,
+        ...(b && {
+          booking: {
+            status: b.status,
+            ...(b.acceptedOn && {
+              estimateId: b.estimateId,
+              version: b.version,
+            }),
+          },
+        }),
+      });
       return;
     }
     const {

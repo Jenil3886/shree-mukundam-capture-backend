@@ -1,4 +1,9 @@
-import { claimNumber, nextSeriesNumber, prepareDocumentSequences, teamDocumentSeries } from './documentNumbers.js';
+import {
+  claimNumber,
+  nextSeriesNumber,
+  prepareDocumentSequences,
+  teamDocumentSeries,
+} from './documentNumbers.js';
 import { documentDay, teamDocumentFilename } from './documentNames.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
@@ -139,7 +144,10 @@ const operations = z.discriminatedUnion('type', [
     type: z.literal('issue'),
     kind: z.enum(kinds),
     source: key.optional(),
-    month: z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/).optional(),
+    month: z
+      .string()
+      .regex(/^\d{4}-(?:0[1-9]|1[0-2])$/)
+      .optional(),
   }),
 ]);
 const request = z.strictObject({
@@ -508,8 +516,28 @@ export async function captureAcceptance(
   await save(c, session, entry);
 }
 
-async function read(c: StudioCollections, session: ClientSession) {
-  const w = await c.workspaceData.findOne({ _id: 'studio' }, { session });
+async function read(
+  c: StudioCollections,
+  session: ClientSession,
+  summary = false,
+) {
+  const w = await c.workspaceData.findOne(
+    { _id: 'studio' },
+    {
+      session,
+      ...(summary && {
+        projection: {
+          revision: 1,
+          teamRevision: 1,
+          scheduleRevision: 1,
+          'data.settings.team.id': 1,
+          'data.settings.team.name': 1,
+          'data.bookings.id': 1,
+          'data.bookings.status': 1,
+        },
+      }),
+    },
+  );
   const profiles = await c.teamMembers
     .find(
       {},
@@ -743,9 +771,19 @@ function processEntry(e: Entry, state: State) {
     if (op.kind === 'Payment acknowledgement') transfer(must(op.source));
     else if (op.source) fail('Unexpected transfer.');
     if (op.kind === 'Salary slip') {
-      if (member.basis !== 'Fixed salary' || !op.month || op.month > documentDay().slice(0, 7))
-        fail('Choose a current or past salary period for a fixed-salary team member.');
-      if (!payments.some((payment) => payment.date.startsWith(op.month!) && payment.net > 0))
+      if (
+        member.basis !== 'Fixed salary' ||
+        !op.month ||
+        op.month > documentDay().slice(0, 7)
+      )
+        fail(
+          'Choose a current or past salary period for a fixed-salary team member.',
+        );
+      if (
+        !payments.some(
+          (payment) => payment.date.startsWith(op.month!) && payment.net > 0,
+        )
+      )
         fail('Record a payment for this salary period before issuing a slip.');
     } else if (op.month) fail('A salary period is only used on salary slips.');
   } else if ('assignment' in op) {
@@ -859,15 +897,24 @@ function processEntry(e: Entry, state: State) {
           : op.type === 'reverse'
             ? op.kind
             : 'Advance allocation';
-    const period = op.type === 'issue' && op.kind === 'Salary slip' ? op.month : undefined;
-    const periodPayments = period ? paid.filter((payment) => payment.date.startsWith(period)) : [];
+    const period =
+      op.type === 'issue' && op.kind === 'Salary slip' ? op.month : undefined;
+    const periodPayments = period
+      ? paid.filter((payment) => payment.date.startsWith(period))
+      : [];
     const lines: Paper['rows'] = [];
     const references = new Set<string>();
     const label = (id: string) => {
       const r = row(id);
-      const bookingId = r.snapshot?.bookingId || (r.kind === 'booking' ? r.projectId : undefined);
-      const order = studioData.bookings.find((booking) => booking.id === bookingId)?.orderId;
-      const reference = studioData.documents.find((doc) => doc.id === order)?.number;
+      const bookingId =
+        r.snapshot?.bookingId ||
+        (r.kind === 'booking' ? r.projectId : undefined);
+      const order = studioData.bookings.find(
+        (booking) => booking.id === bookingId,
+      )?.orderId;
+      const reference = studioData.documents.find(
+        (doc) => doc.id === order,
+      )?.number;
       if (reference) references.add(reference);
       return [
         r.snapshot?.project || r.project,
@@ -883,10 +930,14 @@ function processEntry(e: Entry, state: State) {
           ? transfer(op.source)
           : undefined;
     if (period) {
-      lines.push(...periodPayments.map((payment) => ({
-        label: [payment.number, payment.date, payment.mode].filter(Boolean).join(' · '),
-        amount: payment.net,
-      })));
+      lines.push(
+        ...periodPayments.map((payment) => ({
+          label: [payment.number, payment.date, payment.mode]
+            .filter(Boolean)
+            .join(' · '),
+          amount: payment.net,
+        })),
+      );
     } else if (source) {
       lines.push(
         ...source.lines.map((l) => ({
@@ -969,7 +1020,9 @@ function processEntry(e: Entry, state: State) {
             .join(' · ')
         : '',
       rows: lines,
-      amount: period ? total(periodPayments.map((payment) => payment.net)) : source?.amount,
+      amount: period
+        ? total(periodPayments.map((payment) => payment.net))
+        : source?.amount,
       paid: total(paid.map((p) => p.net)),
       credit: total(paid.map((p) => p.available)),
       approved: total(own.map((r) => r.approved)),
@@ -978,15 +1031,255 @@ function processEntry(e: Entry, state: State) {
     };
   }
 }
+const views = [
+  'Overview',
+  'Pending approvals',
+  'Outstanding',
+  'Upcoming settlements',
+  'Partially paid',
+  'Paid',
+  'Advances',
+  'Payment history',
+  'Activity & documents',
+];
+
+const ledgerQuery = z.object({
+  view: z.enum(['list', 'member', 'rates']),
+  page: z.coerce.number().int().min(0).max(100000).default(0),
+  tab: z.string().max(50).default(views[0]),
+  assignment: z.string().max(160).optional(),
+  member: z.string().max(160).optional(),
+  project: z.string().max(160).optional(),
+  q: z.string().max(300).optional(),
+  start: z.string().max(10).optional(),
+  end: z.string().max(10).optional(),
+  sort: z.string().max(30).optional(),
+  role: z.string().max(100).optional(),
+  status: z.string().max(100).optional(),
+});
+function ledgerPage(
+  l: Awaited<ReturnType<typeof read>>['ledger'],
+  filters: z.infer<typeof ledgerQuery>,
+) {
+  const { member: who, project: where, assignment, page, tab } = filters;
+  const names = new Map(l.members.map((m) => [m.id, m.name]));
+  const name = (key: string) => names.get(key) || 'Former member';
+  const label = (r: Row) =>
+    [r.project, r.label, r.snapshot?.role || r.role]
+      .filter(Boolean)
+      .join(' · ');
+  const rates = l.rates.filter((r) => r.member === who);
+  if (filters.view !== 'list') {
+    if (!who) throw new WorkspaceError(400, 'Choose a member.');
+    return {
+      ...l,
+      members: l.members.filter((m) => m.id === who),
+      rates,
+      events: [],
+      rows:
+        filters.view === 'rates' ? [] : l.rows.filter((r) => r.member === who),
+      payments:
+        filters.view === 'rates'
+          ? []
+          : l.payments.filter((p) => p.member === who),
+    };
+  }
+  const dateMatch = (d: string) =>
+    (!filters.start || d >= filters.start) &&
+    (!filters.end || d <= filters.end);
+  const search = (s: string) =>
+    s.toLowerCase().includes((filters.q || '').trim().toLowerCase());
+  const match = (id: string) => !who || who === id;
+  const relevant = (r: Row) =>
+    match(r.member) &&
+    (!assignment || assignment === r.id) &&
+    (!where || r.projectId === where || r.bookingId === where);
+  const account = l.rows.filter(relevant);
+  const all = l.payments.filter((p) => match(p.member));
+  const scope = Boolean(where || assignment);
+  const paid = total(account.map((r) => r.paid));
+  const metrics: [string, number][] = [
+    ['Committed', total(account.map((r) => r.committed))],
+    ['Earned', total(account.map((r) => r.earned))],
+    ['Approved', total(account.map((r) => r.approved))],
+    ['Applied', paid],
+    ['Outstanding', total(account.map((r) => r.due))],
+    ...(scope
+      ? [
+          ['Reimbursed costs', total(account.map((r) => r.reimbursed))] as [
+            string,
+            number,
+          ],
+        ]
+      : ([
+          ['Reimbursements', total(account.map((r) => r.reimbursed))],
+          ['Net paid', total(all.map((p) => p.net))],
+          ['Advances', total(all.map((p) => p.available))],
+        ] as [string, number][])),
+  ];
+  const date = (r: Row) => r.terms?.due || r.date;
+  const applicable = account.filter(
+    (r) =>
+      (!filters.role || filters.role === r.role) &&
+      (!filters.status || filters.status === r.statusLabel),
+  );
+  const rowMap = new Map(l.rows.map((x) => [x.id, x]));
+  const row = (id: string) => rowMap.get(id);
+  const relatedIds = new Set(applicable.map((x) => x.id));
+  const related = (id: string) => relatedIds.has(id);
+  const limited = scope || filters.role || filters.status;
+  const entries = l.events
+    .slice()
+    .reverse()
+    .filter(
+      (e) =>
+        match(e.member) &&
+        dateMatch(
+          new Date(e.at).toLocaleDateString('en-CA', {
+            timeZone: 'Asia/Kolkata',
+          }),
+        ) &&
+        (!limited ||
+          ('assignment' in e.op && related(e.op.assignment ?? '')) ||
+          ('lines' in e.op &&
+            e.op.lines?.some((x) => related(x.assignment)))) &&
+        search(
+          [
+            name(e.member),
+            'reason' in e.op ? e.op.reason : '',
+            e.op.type,
+            e.number,
+            'assignment' in e.op &&
+              e.op.assignment &&
+              row(e.op.assignment)?.project,
+          ].join(' '),
+        ),
+    );
+  const payments = all
+    .slice()
+    .reverse()
+    .filter(
+      (p) =>
+        (tab !== 'Advances' || p.available > 0) &&
+        dateMatch(p.date) &&
+        (!limited ||
+          [...p.lines, ...p.allocations].some((x) => related(x.assignment))) &&
+        search(
+          [
+            p.reference,
+            p.mode,
+            p.number,
+            name(p.member),
+            p.note,
+            ...p.allocations.map((x) => row(x.assignment)?.project),
+          ].join(' '),
+        ),
+    );
+  const list = applicable.filter(
+    (r) =>
+      dateMatch(date(r)) &&
+      search([label(r), name(r.member), r.status, r.statusLabel].join(' ')) &&
+      (tab === views[1]
+        ? r.pending > 0 || (r.stopped && !r.closed && !r.coveredBy)
+        : tab === views[2]
+          ? r.due > 0
+          : tab === views[3]
+            ? r.due > 0 && r.terms?.due
+            : tab === views[4]
+              ? r.due > 0 && r.paid > 0
+              : tab === views[5]
+                ? r.approved > 0 &&
+                  !r.due &&
+                  !r.pending &&
+                  r.earned === r.committed
+                : true),
+  );
+  const sort = filters.sort || 'Default';
+  if (sort === 'Member') {
+    list.sort((a, b) => name(a.member).localeCompare(name(b.member)));
+    payments.sort((a, b) => name(a.member).localeCompare(name(b.member)));
+    entries.sort((a, b) => name(a.member).localeCompare(name(b.member)));
+  } else if (sort === 'Amount') {
+    list.sort((a, b) => b.due - a.due);
+    payments.sort((a, b) => b.net - a.net);
+    entries.sort(
+      (a, b) =>
+        (('amount' in b.op && b.op.amount) || b.earned || 0) -
+        (('amount' in a.op && a.op.amount) || a.earned || 0),
+    );
+  } else if (sort === 'Newest') {
+    list.sort((a, b) => date(b).localeCompare(date(a)));
+    payments.sort((a, b) => b.date.localeCompare(a.date));
+  } else if (tab === views[3])
+    list.sort((a, b) => date(a).localeCompare(date(b)));
+  else
+    list.sort(
+      (a, b) =>
+        b.pending - a.pending || b.due - a.due || b.committed - a.committed,
+    );
+  const activity = tab === views[8],
+    cash = tab === views[6] || tab === views[7];
+  const size = 12,
+    n = activity ? entries.length : cash ? payments.length : list.length;
+  const last = Math.max(0, Math.ceil(n / size) - 1),
+    current = Math.min(page, last),
+    start = current * size;
+
+  const visibleEvents = activity ? entries.slice(start, start + size) : [];
+  const visiblePayments = cash ? payments.slice(start, start + size) : [];
+  const ids = new Set(
+    visiblePayments.flatMap((p) => p.allocations.map((a) => a.assignment)),
+  );
+  const sources = new Set<string>();
+  for (const e of visibleEvents) {
+    if ('assignment' in e.op && e.op.assignment) ids.add(e.op.assignment);
+    if ('source' in e.op && e.op.source) sources.add(e.op.source);
+  }
+  const options = Array.from(
+    new Map(
+      l.rows.map((r) => [r.projectId, { id: r.projectId, name: r.project }]),
+    ).values(),
+  );
+  return {
+    ...l,
+    members: l.members.map(({ id, name, basis }) => ({ id, name, basis })),
+    rates: [],
+    events: visibleEvents,
+    payments: visiblePayments,
+    rows: activity || cash ? [] : list.slice(start, start + size),
+    pageInfo: {
+      metrics,
+      n,
+      last,
+      current,
+      roles: [...new Set(l.rows.map((r) => r.role))],
+      statuses: [...new Set(l.rows.map((r) => r.statusLabel))],
+      projects: options,
+      labels: l.rows
+        .filter((r) => ids.has(r.id))
+        .map((r) => ({ id: r.id, label: label(r) })),
+      numbers: l.payments
+        .filter((p) => sources.has(p.id))
+        .map((p) => ({ id: p.id, number: p.number })),
+    },
+  };
+}
 export function teamPayRoutes(c: StudioCollections, client: MongoClient) {
   const router = Router();
   router.get('/', async (_req, res) => {
+    const params =
+      _req.query.view === undefined
+        ? undefined
+        : ledgerQuery.safeParse(_req.query);
+    if (params && !params.success) return res.sendStatus(400);
     const data = await client.withSession((s) =>
-      s.withTransaction(async () => (await read(c, s)).ledger, {
+      s.withTransaction(async () => (await read(c, s, true)).ledger, {
         readConcern: { level: 'snapshot' },
       }),
     );
-    res.json(data);
+    res
+      .set('Cache-Control', 'no-store')
+      .json(params?.success ? ledgerPage(data, params.data) : data);
   });
   router.get('/:id', async (req, res) => {
     const entry = await c.teamLedger.findOne(
@@ -1055,10 +1348,20 @@ export function teamPayRoutes(c: StudioCollections, client: MongoClient) {
           const series = teamDocumentSeries(entry.paper.title);
           await prepareDocumentSequences(c, data, s);
           entry.paper.number = nextSeriesNumber(data, series);
-          await claimNumber(c, s, series, entry.paper.number, 'team:' + entry._id, entry.paper.issuedOn!);
+          await claimNumber(
+            c,
+            s,
+            series,
+            entry.paper.number,
+            'team:' + entry._id,
+            entry.paper.issuedOn!,
+          );
           await c.workspaceData.updateOne(
             { _id: 'studio' },
-            { $set: { 'data.documentSequences': data.documentSequences }, $inc: { revision: 1 } },
+            {
+              $set: { 'data.documentSequences': data.documentSequences },
+              $inc: { revision: 1 },
+            },
             { session: s },
           );
         }

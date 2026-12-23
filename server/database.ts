@@ -1,3 +1,4 @@
+import type { createClientEnquiryPilot } from './clientEnquiryPilot.js';
 import { quotationCollections } from './quotationService.js';
 import { type Db } from 'mongodb';
 import {
@@ -26,7 +27,11 @@ export interface WorkspaceAccount {
     about?: string;
   };
   name?: string;
-  status?: 'active' | 'suspended';
+  status?: 'active' | 'suspended' | 'deactivated';
+  inviteAdmins?: boolean;
+  lastLogin?: Date;
+  verifiedAt?: Date;
+  teamAccess?: boolean;
   passwordHash: string;
   revision: number;
   createdAt: Date;
@@ -81,6 +86,12 @@ export interface WorkspaceInvitation {
   role: WorkspaceAccount['role'];
   memberId?: string;
   invitedBy: string;
+  legacyBinding?: boolean;
+  workspace?: 'studio';
+  purpose?: 'invite';
+  bootstrap?: boolean;
+  attempts?: number;
+  delivery?: 'sending' | 'failed' | 'sent';
   createdAt: Date;
   expiresAt: Date;
   status: 'pending' | 'accepted' | 'revoked' | 'expired';
@@ -89,6 +100,19 @@ export interface WorkspaceInvitation {
 export function studioCollections(db: Db) {
   return {
     ...estimationCollections(db),
+    pilotWriter: undefined as
+      | {
+          epoch: number;
+          command: ReturnType<
+            typeof createClientEnquiryPilot
+          >['authority']['command'];
+          intake: ReturnType<
+            typeof createClientEnquiryPilot
+          >['authority']['intake'];
+        }
+      | undefined,
+    pilotReaders: undefined as
+      ReturnType<typeof createClientEnquiryPilot>['native'] | undefined,
     ...quotationCollections(db),
     photos: db.collection<PhotoDocument>('photoPlacements'),
     editingJobs:
@@ -103,7 +127,10 @@ export function studioCollections(db: Db) {
     teamMembers:
       db.collection<import('./teamMembers.js').Profile>('teamMembers'),
     workspaceData: db.collection<WorkspaceDocument>('workspaceData'),
-    documentNumbers: db.collection<import('./documentNumbers.js').IssuedNumber>('documentNumbers'),
+    documentNumbers:
+      db.collection<import('./documentNumbers.js').IssuedNumber>(
+        'documentNumbers',
+      ),
     users: db.collection<WorkspaceAccount>('users'),
     workspaceSessions: db.collection<WorkspaceSession>('workspaceSessions'),
     workspaceAccessLinks: db.collection<WorkspaceAccessLink>(
@@ -245,5 +272,44 @@ export async function migrateStudioUsers(
 }
 
 export function publicPhoto({ _id, ...photo }: PhotoDocument): SavedPhoto {
-  return { id: _id, ...photo };
+  const { src, publicId, width, height, alt, crop, revision, variants } = photo;
+  return {
+    id: _id,
+    src,
+    publicId,
+    width,
+    height,
+    alt,
+    crop,
+    revision,
+    variants: variants?.map(({ width, src }) => ({ width, src })),
+  };
+}
+
+// Only pending, unexpired invitations from an existing owner are eligible.
+// Reversal never reopens an accepted, revoked or expired invitation.
+export async function migrateInvitationBindings(
+  c: StudioCollections,
+  direction: 'up' | 'down' = 'up',
+) {
+  if (direction === 'down')
+    return c.workspaceInvitations.updateMany(
+      { legacyBinding: true, status: 'pending' },
+      { $unset: { legacyBinding: '', workspace: '', purpose: '' } },
+    );
+  const owners = await c.users.distinct('_id', {
+    role: 'owner',
+    status: { $nin: ['suspended', 'deactivated'] },
+  });
+  return c.workspaceInvitations.updateMany(
+    {
+      status: 'pending',
+      invitedBy: { $in: owners },
+      expiresAt: { $gt: new Date() },
+      role: { $in: ['manager', 'editor', 'portfolio-editor'] },
+      workspace: { $exists: false },
+      purpose: { $exists: false },
+    },
+    { $set: { workspace: 'studio', purpose: 'invite', legacyBinding: true } },
+  );
 }

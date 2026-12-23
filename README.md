@@ -1,20 +1,51 @@
 # Shree Mukundam Capture API
 
-Use the Node.js version pinned in `.node-version`. Install dependencies in
-each of the three sibling repositories with `npm ci`. In this API repository,
-copy `.env.example` to `.env` and start a local MongoDB replica set.
-Development defaults to loopback port 27017 and the `shree_mukundam` database. Start all three services with:
+Use Node.js 24.24.0 (see `.node-version`), npm and a local `mongod` binary.
+Run `npm ci` in each sibling repository, then run this from the backend repository:
 
 ```sh
 npm run dev:stack
 ```
 
-Open [Studio](http://localhost:5181/studio/login) or the
-[public portfolio](http://localhost:5175/). The API runs at
-`http://127.0.0.1:3001` and `GET /healthz` checks MongoDB. Each service also
-supports `npm run dev` from its own directory. Vite dev and preview proxy
-relative `/api` requests to the API. Use `localhost` for both browser URLs and
-the configured origin allowlists.
+Open [Studio](http://localhost:5181/studio/login) and the
+[public website](http://localhost:5175/). Vite forwards relative `/api` to
+the dedicated Express API at `http://127.0.0.1:3001`. The launcher checks
+ports before starting, starts its dedicated loopback replica set on port
+27018, waits for a writable primary and `/readyz`, then starts both frontends.
+The MongoDB data directory is `.local/development-mongo` here and persists
+between launches. `--isolated` uses a disposable directory for testing.
+
+If the two frontend terminals are already running with those default ports
+and forwarding to port 3001, run `npm run dev:stack -- --api-only` to supply
+the backend and managed database without replacing the frontends. If you want
+the combined launcher to own all processes, stop the existing frontends from
+their own terminals first. Ctrl+C stops only the processes started by the launcher.
+The launcher retries an unexpected local API or MongoDB process exit up to three times.
+It supervises the backend directly. Restart it after backend source edits. Vite
+continues to reload frontend edits.
+
+The managed database is independent of your Homebrew MongoDB and starts empty.
+To set up its first Owner, set `SHREE_DEV_OWNER_EMAIL` in the backend's ignored
+`.env` to the single approved local address, then restart the stack and open
+Studio. This setting only fills the setup allowlist for the managed database.
+Existing accounts keep their ownership and credentials. The hosted deployment
+configuration still uses its separately configured owner invitation or allowlist.
+
+The launcher disables external SMTP and Cloudinary. Studio setup and recovery
+mail is captured under `.local/development-access-mail/` (or the private
+temporary directory printed by `--isolated`). Open the latest matching text
+file on your machine and use its link in the browser. Treat those files as
+credentials and never share or commit them. Restarting development preserves
+the managed database. Use the separate external-SMTP configuration only where
+delivery has been approved.
+
+Use `npm run dev` to run only the backend with an independently managed local
+replica set on 27017. Set `SHREE_DEV_MONGOD` if `mongod` is not on PATH.
+
+`/livez` verifies the process is listening. `/readyz` and its compatibility
+alias `/healthz` check MongoDB. A proxy 502 means Vite cannot connect to the
+API. A backend 503 means an API process answered but is not ready or a
+dependency was unavailable. A 401 is a separate authentication response.
 
 See the [authentication and API architecture](AUTHENTICATION-ARCHITECTURE.md)
 for local configuration, diagnostics and security boundaries. Use the

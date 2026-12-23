@@ -762,26 +762,8 @@ export function quotationService(
     };
   }
   async function states() {
-    const controls = await c.quoteControls
-      .find({ active: { $exists: true } }, { projection: { active: 1 } })
-      .toArray();
-    const keys = controls.flatMap((control) =>
-      control.active ? [control.active] : [],
-    );
-    const issues = await c.quoteIssues.find({ _id: { $in: keys } }).toArray();
-    const artifacts = new Map(
-      (await c.quoteArtifacts.find({ _id: { $in: keys } }).toArray()).map(
-        (artifact) => [artifact._id, artifact],
-      ),
-    );
-    return Object.fromEntries(
-      issues.map((issue) => [
-        issue.quoteId,
-        lifecycle(issue, artifacts.get(issue._id) ?? null, now()),
-      ]),
-    );
+    return Object.fromEntries(await activeStates(c, now));
   }
-
   async function detail(actor: Actor, quoteId: string) {
     const config = await settings();
     const control = await c.quoteControls.findOne({ _id: quoteId });
@@ -1427,3 +1409,39 @@ export function quotationService(
   };
 }
 export type QuotationService = ReturnType<typeof quotationService>;
+
+export async function activeStates(
+  c: StudioCollections,
+  now: () => Date,
+  ids?: string[],
+) {
+  if (ids?.length === 0) return new Map<string, string>();
+  const controls = await c.quoteControls
+    .find(
+      { ...(ids ? { _id: { $in: ids } } : {}), active: { $exists: true } },
+      { projection: { active: 1 } },
+    )
+    .toArray();
+  const keys = controls.flatMap((control) =>
+    control.active ? [control.active] : [],
+  );
+  const issues = await c.quoteIssues
+    .find(
+      { _id: { $in: keys } },
+      { projection: { quoteId: 1, state: 1, 'content.expiresAt': 1 } },
+    )
+    .toArray();
+  const artifacts = new Map(
+    (
+      await c.quoteArtifacts
+        .find({ _id: { $in: keys } }, { projection: { state: 1 } })
+        .toArray()
+    ).map((artifact) => [artifact._id, artifact]),
+  );
+  return new Map<string, string>(
+    issues.map((issue) => [
+      issue.quoteId,
+      lifecycle(issue, artifacts.get(issue._id) ?? null, now()),
+    ]),
+  );
+}

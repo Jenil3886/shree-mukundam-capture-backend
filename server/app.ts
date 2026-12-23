@@ -1,3 +1,5 @@
+import type { createClientEnquiryPilot } from './clientEnquiryPilot.js';
+import { issueInvitation } from './invitation.js';
 import { samplePackageRoutes } from './samplePackageRoutes.js';
 import { addReviewIndex } from './readiness.js';
 import { reconciliation } from './reconciliation.js';
@@ -27,6 +29,7 @@ import type { Db } from 'mongodb';
 import {
   ensureStudioIndexes,
   migrateStudioUsers,
+  migrateInvitationBindings,
   studioCollections,
 } from './database.js';
 import { photoRoutes } from './photos.js';
@@ -47,6 +50,9 @@ export async function createApp({
   storage,
   trustProxy = 0,
   hostedFrontends,
+  clientEnquiryPilot,
+  clientEnquiryCandidate = false,
+  clientEnquiryEpoch,
   quotationRuntime = localQuotationRuntime(),
 }: {
   db: Db;
@@ -55,15 +61,108 @@ export async function createApp({
   storage?: PhotoStorage;
   trustProxy?: number;
   hostedFrontends?: HostedFrontends;
+  clientEnquiryCandidate?: boolean;
+  clientEnquiryEpoch?: number;
+  clientEnquiryPilot?: ReturnType<typeof createClientEnquiryPilot>;
   quotationRuntime?: QuotationRuntime;
 }) {
   const app = express();
+  const logLocalRequests =
+    process.env.NODE_ENV === 'development' &&
+    process.env.SHREE_DEV_REQUEST_LOG === '1';
   const collections = studioCollections(db);
+  if (
+    clientEnquiryEpoch !== undefined &&
+    (!clientEnquiryCandidate ||
+      !Number.isSafeInteger(clientEnquiryEpoch) ||
+      clientEnquiryEpoch < 1)
+  )
+    throw new Error('Invalid synthetic authority epoch.');
+  if (clientEnquiryCandidate && !clientEnquiryPilot)
+    throw new Error('Candidate readers require the isolated pilot.');
+  if (clientEnquiryPilot) {
+    const isLoopbackOrigin = (origin?: string) =>
+      !!origin && /^http:\/\/127\.0\.0\.1:\d+$/.test(origin);
+    if (
+      clientEnquiryPilot.source !== db ||
+      !isLoopbackOrigin(auth.origin) ||
+      !isLoopbackOrigin(auth.studioOrigin) ||
+      workspaceAccess.mail ||
+      workspaceAccess.initialAdminEmail ||
+      storage ||
+      quotationRuntime
+    )
+      throw new Error(
+        'Client and enquiry pilot requires isolated local HTTP with delivery disabled.',
+      );
+    if (clientEnquiryCandidate) {
+      collections.pilotReaders = clientEnquiryPilot.native;
+      if (clientEnquiryEpoch !== undefined)
+        collections.pilotWriter = {
+          epoch: clientEnquiryEpoch,
+          command: clientEnquiryPilot.authority.command,
+          intake: clientEnquiryPilot.authority.intake,
+        };
+    } else collections.workspaceData = clientEnquiryPilot.guarded;
+  }
+  if (clientEnquiryPilot) {
+    app.use((req, res, next) => {
+      if (
+        req.socket.remoteAddress === '127.0.0.1' ||
+        req.socket.remoteAddress === '::ffff:127.0.0.1'
+      )
+        next();
+      else res.sendStatus(404);
+    });
+  }
+  if (clientEnquiryCandidate)
+    app.use((req, res, next) => {
+      const allowed =
+        /^\/api\/workspace\/(?:clients(?:\/[a-zA-Z0-9_-]+)?|sales\/enquiries)$/;
+      if (
+        (req.method === 'GET' && allowed.test(req.path)) ||
+        (req.method === 'POST' &&
+          (['/api/workspace/login', '/api/workspace/clients/options'].includes(
+            req.path,
+          ) ||
+            (!!collections.pilotWriter &&
+              (req.path === '/api/enquiries' ||
+                (req.path === '/api/workspace/commands' &&
+                  req.query.response === 'receipt')))))
+      )
+        next();
+      else res.sendStatus(404);
+    });
   await ensureStudioIndexes(collections);
   const migrated = await migrateStudioUsers(db, collections);
+  await migrateInvitationBindings(collections);
   if (migrated) console.info('Studio accounts migrated:', migrated);
   if (process.env.NODE_ENV !== 'production')
     await seedPhotoPlacements(collections.photos);
+  if (workspaceAccess.initialAdminEmail) {
+    const initialize = () =>
+      issueInvitation(
+        collections,
+        db.client,
+        { ...workspaceAccess, studioOrigin: auth.studioOrigin },
+        {
+          email: workspaceAccess.initialAdminEmail!,
+          actor: 'system',
+          role: 'owner',
+          bootstrap: true,
+        },
+      );
+    // Only the transaction winner dispatches. A retry rotates the token.
+    if (workspaceAccess.mail) {
+      await initialize();
+      const timer = setInterval(() => {
+        void initialize().catch(() => console.warn('Owner setup retry failed'));
+      }, 65000);
+      timer.unref();
+      setTimeout(() => clearInterval(timer), 200000).unref();
+      app.once('shutdown', () => clearInterval(timer));
+    } else console.warn('Owner invitation requires SMTP configuration.');
+  }
   const workspace = workspaceAuth(
     collections,
     { ...auth, portfolioOnStudioOrigin: Boolean(hostedFrontends) },
@@ -105,11 +204,13 @@ export async function createApp({
           (service === 'quotation' && res.statusCode >= 400);
         if (
           failed ||
+          logLocalRequests ||
           (!sessionStream && (disconnected || durationMs >= 2_000))
         ) {
           serviceLog(failed || disconnected ? 'warn' : 'info', 'http.request', {
             requestId,
             service,
+            ...(logLocalRequests && { method: req.method }),
             status: disconnected ? undefined : res.statusCode,
             disconnected,
             durationMs,
@@ -294,14 +395,17 @@ export async function createApp({
       res.status(error.status).json({ message: 'Invalid request.' });
       return;
     }
-    const unavailable = [
-      'MongoServerSelectionError',
-      'MongoNetworkError',
-      'MongoNetworkTimeoutError',
-      'MongoOperationTimeoutError',
-      'MongoNotConnectedError',
-      'WaitQueueTimeoutError',
-    ].includes(error?.name);
+    const unavailable =
+      [
+        'MongoServerSelectionError',
+        'MongoNetworkError',
+        'MongoNetworkTimeoutError',
+        'MongoOperationTimeoutError',
+        'MongoNotConnectedError',
+        'WaitQueueTimeoutError',
+      ].includes(error?.name) ||
+      // Session read deadlines use a DOM TimeoutError from the Mongo driver.
+      (error instanceof DOMException && error.name === 'TimeoutError');
     serviceLog(unavailable ? 'warn' : 'error', 'http.request.failure', {
       requestId: res.locals.requestId,
       ...errorDetails(error),

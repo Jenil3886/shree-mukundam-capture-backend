@@ -23,7 +23,7 @@ const input = z.object({
 });
 
 export function websiteEnquiries(
-  { workspaceData, limits }: StudioCollections,
+  { workspaceData, limits, pilotWriter }: StudioCollections,
   portfolioOrigin: string,
 ) {
   const router = Router();
@@ -54,6 +54,36 @@ export function websiteEnquiries(
     const digest = createHash('sha256')
       .update(JSON.stringify(parsed.data))
       .digest('hex');
+    const clientId = uid();
+    const id = uid();
+    const client = { id: clientId, name, phone, couple: '', address: '' };
+    const enquiry = {
+      id,
+      clientId,
+      source: 'Website',
+      followup: today(),
+      shoot,
+      request: [
+        shoot.category,
+        shoot.city,
+        shoot.date,
+        shoot.story,
+        shoot.requirements,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    };
+    if (pilotWriter) {
+      const result = await pilotWriter.intake(
+        pilotWriter.epoch,
+        requestId,
+        digest,
+        client,
+        enquiry,
+      );
+      res.status(result.replayed ? 200 : 201).json({ submitted: true });
+      return;
+    }
     for (let attempt = 0; attempt < 5; attempt++) {
       const before = await workspaceData.findOne({ _id: 'studio' });
       const replay = before?.replays.find(
@@ -71,25 +101,8 @@ export function websiteEnquiries(
         return;
       }
       const data = before?.data ?? blankWorkspace();
-      const clientId = uid();
-      const id = uid();
-      data.clients.push({ id: clientId, name, phone, couple: '', address: '' });
-      data.leads.push({
-        id,
-        clientId,
-        source: 'Website',
-        followup: today(),
-        shoot,
-        request: [
-          shoot.category,
-          shoot.city,
-          shoot.date,
-          shoot.story,
-          shoot.requirements,
-        ]
-          .filter(Boolean)
-          .join(' · '),
-      });
+      data.clients.push(client);
+      data.leads.push(enquiry);
       try {
         const saved = await workspaceData.updateOne(
           { _id: 'studio', revision: before?.revision ?? 0 },

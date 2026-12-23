@@ -6,6 +6,9 @@ export function documentDay(value = new Date()) {
 
 export function safeFilenameNumber(number: string | undefined) {
   const value = number?.trim() ?? '';
+  // Some hexadecimal IDs also satisfy the business number format.
+  if (/^(?:[a-f\d]{32}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i.test(value))
+    return undefined;
   return /^[A-Z](?:[A-Z ._-]|[0-9]{1,4}(?=[A-Z ._-])){0,23}[0-9]{1,9}$/i.test(value)
     ? value.replace(/[^a-zA-Z0-9_-]+/g, '-')
     : undefined;

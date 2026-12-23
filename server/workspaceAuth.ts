@@ -1,3 +1,4 @@
+import { securityNotice } from './invitation.js';
 import { z } from 'zod';
 import { thumbnail } from './teamMembers.js';
 import { createHash, randomBytes } from 'node:crypto';
@@ -22,6 +23,7 @@ import {
 } from './workspaceAccess.js';
 import {
   checkPassword,
+  passwordPolicy,
   hashPassword,
   isAcceptablePassword,
   isValidEmail,
@@ -73,6 +75,7 @@ export function workspaceAuth(
   const sessionListeners = new Map<
     string,
     {
+      email: string;
       responses: Set<Response>;
       heartbeat?: ReturnType<typeof setTimeout>;
     }
@@ -83,6 +86,21 @@ export function workspaceAuth(
         listener.write('event: changed\ndata: {}\n\n');
         listener.end();
       }
+    }
+  }
+
+  // Notify only invalid sessions. A new login can race the commit, or a
+  // reset can already have created a replacement session for this account.
+  function recheckAccount(email: string) {
+    for (const [id, group] of sessionListeners) {
+      if (group.email !== email) continue;
+      void resolveSession(id)
+        .then((current) => {
+          if (!current) notifySessionChange([id]);
+        })
+        .catch(() => {
+          /* Heartbeat retries transient database failures. */
+        });
     }
   }
 
@@ -164,20 +182,30 @@ export function workspaceAuth(
   }
 
   async function activeRole(
-    account: Pick<WorkspaceAccount, 'role' | 'memberId' | 'status'>,
+    account: Pick<
+      WorkspaceAccount,
+      'teamAccess' | 'role' | 'memberId' | 'status'
+    >,
     session?: ClientSession,
   ) {
-    if (account.status === 'suspended') return undefined;
+    if (account.status === 'suspended' || account.status === 'deactivated')
+      return undefined;
     const role = normalizeRole(account.role);
     if (!role) return undefined;
     if (role === 'owner' || role === 'manager' || role === 'portfolio-editor')
       return { role };
+    // A pending roster assignment must never match an operational record.
+    if (account.teamAccess && !account.memberId)
+      return { role: 'editor' as const, memberId: '' };
     const record = await workspaceData.findOne(
       { _id: 'studio' },
       { projection: { 'data.settings.team': 1 }, session },
     );
     const member = record?.data.settings.team.find(
-      (m) => m.id === account.memberId && m.role === 'Editor',
+      (m) =>
+        m.id === account.memberId &&
+        !m.inactive &&
+        (account.teamAccess || m.role === 'Editor'),
     );
     return member
       ? { role: 'editor' as const, memberId: member.id }
@@ -221,13 +249,17 @@ export function workspaceAuth(
   }
 
   async function resolveSession(id: string | undefined, includePhoto = false) {
+    const signal = AbortSignal.timeout(3000);
     const session =
       id &&
-      (await sessions.findOne({
-        _id: id,
-        expiresAt: { $gt: new Date() },
-        replacedAt: { $exists: false },
-      }));
+      (await sessions.findOne(
+        {
+          _id: id,
+          expiresAt: { $gt: new Date() },
+          replacedAt: { $exists: false },
+        },
+        { signal },
+      ));
     const account =
       session &&
       (await accounts.findOne(
@@ -238,9 +270,11 @@ export function workspaceAuth(
           status: { $ne: 'suspended' },
         },
         {
+          signal,
           projection: {
             role: 1,
             memberId: 1,
+            teamAccess: 1,
             status: 1,
             emailNormalized: 1,
             name: 1,
@@ -255,7 +289,10 @@ export function workspaceAuth(
   }
 
   const requireSession: RequestHandler = async (req, res, next) => {
-    const readProfile = req.method === 'GET' && req.path === '/session';
+    const readProfile =
+      req.method === 'GET' &&
+      req.path === '/session' &&
+      !res.locals.portfolioOnly;
     const resolved = await resolveSession(sessionId(req), readProfile);
     if (!resolved) {
       res.status(401).json({ message: 'Studio sign-in required.' });
@@ -372,11 +409,17 @@ export function workspaceAuth(
       async (account, transaction) =>
         !!(await activeRole(account, transaction)),
       prepareSession,
+      recheckAccount,
     ),
   );
 
   function sessionRoutes(ownerOnly: boolean) {
     const sessionRouter = Router();
+    if (ownerOnly)
+      sessionRouter.use((_req, res, next) => {
+        res.locals.portfolioOnly = true;
+        next();
+      });
     sessionRouter.post('/login', async (req, res) => {
       const email =
         typeof req.body?.email === 'string'
@@ -442,6 +485,10 @@ export function workspaceAuth(
           prepareSession(req, owner, transaction),
         ),
       );
+      await accounts.updateOne(
+        { _id: owner._id },
+        { $set: { lastLogin: new Date() } },
+      );
       await audit('auth.login', email, 'success', email);
       respond(res);
     });
@@ -460,7 +507,10 @@ export function workspaceAuth(
       (_req, res) => {
         const id: string = res.locals.currentSessionId;
         const existing = sessionListeners.get(id);
-        const group = existing ?? { responses: new Set<Response>() };
+        const group = existing ?? {
+          email: String(res.locals.workspaceActor.email),
+          responses: new Set<Response>(),
+        };
         if (!existing) sessionListeners.set(id, group);
         group.responses.add(res);
         res.set({
@@ -516,6 +566,10 @@ export function workspaceAuth(
       requireSession,
       async (req, res) => {
         const email = String(res.locals.workspaceActor.email);
+        if (!(await withinLimit(limits, 'reauth:' + email, 15))) {
+          res.sendStatus(429);
+          return;
+        }
         const account = await accounts.findOne({ _id: email });
         const password =
           typeof req.body?.currentPassword === 'string'
@@ -546,6 +600,73 @@ export function workspaceAuth(
   }
 
   router.use(sessionRoutes(false));
+  router.post('/password/change', requireSession, async (req, res) => {
+    const email = String(res.locals.workspaceActor.email);
+    if (!(await withinLimit(collections.limits, 'change:' + email, 6))) {
+      res.sendStatus(429);
+      return;
+    }
+    const { currentPassword, password, confirmation } = req.body ?? {};
+    const user = await accounts.findOne({
+      _id: email,
+      revision: res.locals.accountRevision,
+    });
+    if (
+      !user ||
+      typeof currentPassword !== 'string' ||
+      !isAcceptablePassword(currentPassword) ||
+      !(await checkPassword(user.passwordHash, currentPassword))
+    ) {
+      res.status(403).json({ message: 'Check your current password.' });
+      return;
+    }
+    if (
+      typeof password !== 'string' ||
+      !passwordPolicy(password) ||
+      password !== confirmation ||
+      password === currentPassword
+    ) {
+      res.status(422).json({
+        message:
+          'Use matching new passwords of at least 15 characters and at most 256 bytes.',
+      });
+      return;
+    }
+    const passwordHash = await hashPassword(password);
+    const changed = await client.withSession((session) =>
+      session.withTransaction(async () => {
+        const result = await accounts.updateOne(
+          { _id: email, revision: user.revision },
+          { $set: { passwordHash }, $inc: { revision: 1 } },
+          { session },
+        );
+        if (!result.modifiedCount) return false;
+        await sessions.deleteMany({ email }, { session });
+        await collections.workspaceAudit.insertOne(
+          {
+            actor: email,
+            target: email,
+            action: 'auth.password-change',
+            timestamp: new Date(),
+            result: 'success',
+          },
+          { session },
+        );
+        return true;
+      }),
+    );
+    if (!changed) {
+      res.sendStatus(409);
+      return;
+    }
+    recheckAccount(email);
+    void securityNotice(
+      accessOptions.mail,
+      user.emailNormalized,
+      'Password changed',
+    );
+    res.clearCookie(cookie, cookieOptions).status(204).end();
+  });
   router.post('/profile', requireSession, async (req, res) => {
     const label = z
       .string()
@@ -613,8 +734,26 @@ export function workspaceAuth(
   });
 
   router.use(requireWorkspace);
+  router.use((req, res, next) => {
+    const actor = res.locals.workspaceActor;
+    if (
+      actor.role === 'editor' &&
+      !/^\/(?:editing(?:\/|$)|records$|my-shoots$|team\/sessions\/revoke-all$)/i.test(
+        req.path,
+      )
+    ) {
+      res.status(403).json({ message: 'Assigned work only.' });
+      return;
+    }
+    next();
+  });
   router.use(
-    workspaceRecords(collections, { ...accessOptions, studioOrigin }, client),
+    workspaceRecords(
+      collections,
+      { ...accessOptions, studioOrigin },
+      client,
+      recheckAccount,
+    ),
   );
   router.use((_req, res) => {
     res

@@ -28,6 +28,7 @@ export const rolePermissions: Record<WorkspaceRole, readonly string[]> = {
 };
 
 export function hasPermission(role: WorkspaceRole, permission: string) {
+  if (!normalizeRole(role)) return false;
   return (
     rolePermissions[role].includes('*') ||
     rolePermissions[role].includes(permission)
@@ -41,4 +42,18 @@ export function normalizeRole(value: unknown): WorkspaceRole | undefined {
     value === 'portfolio-editor'
     ? value
     : undefined;
+}
+
+// Public role names map to the established database and session roles.
+export function canInvite(
+  actor: WorkspaceRole,
+  role: WorkspaceRole,
+  delegate = false,
+) {
+  if (role === 'owner') return false;
+  return (
+    actor === 'owner' ||
+    (actor === 'manager' &&
+      (role === 'editor' || (role === 'manager' && delegate)))
+  );
 }

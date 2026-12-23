@@ -52,6 +52,14 @@ test(
     });
     page.setDefaultTimeout(6000);
     const errors: string[] = [];
+    const broadReads: string[] = [];
+    page.on('request', (request: { url: () => string }) => {
+      if (new URL(request.url()).pathname === '/api/workspace/records') {
+        const path = new URL(page.url()).pathname;
+        if (/^\/(estimates|enquiries|clients|bookings|documents)(\/|$)/.test(path))
+          broadReads.push(path);
+      }
+    });
     page.on('pageerror', (error: Error) => errors.push(error.message));
     await page.route(
       '**/*',
@@ -364,6 +372,7 @@ test(
       await page.getByText(/Vacancies opened.*11 positions/).waitFor();
       await page.goto(origin + '/documents/' + legacy);
       assert.equal(await print('after'), old);
+      assert.deepEqual(broadReads, []);
       assert.deepEqual(errors, []);
     } catch (e) {
       console.error(
@@ -405,7 +414,7 @@ test(
       page.getByRole('button', { name, exact: true }).click();
     const field = (name: string) => page.getByLabel(name, { exact: true });
     const open = () =>
-      page.getByText('Estimate Defaults', { exact: true }).click();
+      page.getByText('Quotation setup', { exact: true }).click();
     const dir = process.env.QUOTATION_TEST_ARTIFACTS;
     await page.goto(origin + '/settings/documents');
     await page.locator('input[name=email]').fill('owner@example.test');
@@ -450,7 +459,7 @@ test(
     ] as const) {
       await page.setViewportSize({ width, height: 940 });
       await page
-        .getByText('Estimate Defaults', { exact: true })
+        .getByText('Quotation setup', { exact: true })
         .evaluate((e: HTMLElement) => e.scrollIntoView({ block: 'start' }));
       await page.evaluate(() => document.fonts.ready);
       assert.ok(
@@ -680,7 +689,7 @@ test(
     await page.locator('input[name=email]').fill('owner@example.test');
     await page.locator('input[name=password]').fill(password);
     await button('Sign in').click();
-    await page.getByText('Estimate Defaults', { exact: true }).click();
+    await page.getByText('Quotation setup', { exact: true }).click();
     await button(
       (before ? 'Configure' : 'Edit') + ' Additional services rate card',
     ).click();
@@ -744,7 +753,7 @@ test(
     await first.getByText('₹15,250.75', { exact: true }).waitFor();
     await first.getByText('Excluded', { exact: true }).waitFor();
     await page.reload();
-    await page.getByText('Estimate Defaults', { exact: true }).click();
+    await page.getByText('Quotation setup', { exact: true }).click();
     await button('Edit Additional services rate card').click();
     await first.getByText('₹15,250.75', { exact: true }).waitFor();
     await button('Preview Rate Card').click();
@@ -837,19 +846,19 @@ test(
           path: join(dir, 'rate-card-after-' + device + '.png'),
         });
     }
-    await button('Delete Venue uplighting').click();
-    await button('Delete Service').click();
+    await button('Archive Venue uplighting').click();
+    await button('Archive service').click();
     await page.getByText('Service archived.', { exact: true }).waitFor();
     await field('Show archived').check();
     await custom.getByText('Archived', { exact: true }).waitFor();
     await page.reload();
-    await page.getByText('Estimate Defaults', { exact: true }).click();
+    await page.getByText('Quotation setup', { exact: true }).click();
     await button('Edit Additional services rate card').click();
     await field('Show archived').check();
     await custom.getByText('Archived', { exact: true }).waitFor();
     await field('Show archived').uncheck();
-    await button('Delete FPV Drone').click();
-    await button('Delete Service').click();
+    await button('Archive FPV Drone').click();
+    await button('Archive service').click();
     await page.getByText('Service archived.', { exact: true }).waitFor();
     await button('Import Starter Rates').click();
     await page

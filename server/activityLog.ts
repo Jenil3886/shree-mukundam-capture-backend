@@ -3,6 +3,24 @@ import type { Filter } from 'mongodb';
 import type { StudioCollections, WorkspaceAuditEvent } from './database.js';
 
 const labels = new Map([
+  ['auth.password-change', ['Password changed', 'Password change failed']],
+  [
+    'auth.reset-request',
+    ['Password reset email sent', 'Password reset email failed'],
+  ],
+  [
+    'owner.initialize',
+    ['Owner invitation prepared', 'Owner initialization failed'],
+  ],
+  [
+    'ownership.transfer',
+    ['Ownership transferred', 'Ownership transfer failed'],
+  ],
+  [
+    'invitation.delivery',
+    ['Invitation delivered to email provider', 'Invitation email failed'],
+  ],
+  ['member.deactivate', ['Account deactivated', 'Deactivation failed']],
   ['auth.login', ['Signed in', 'Failed login attempt']],
   ['auth.logout', ['Signed out', 'Sign-out failed']],
   ['auth.owner-setup', ['Owner account set up', 'Owner setup failed']],
@@ -12,7 +30,7 @@ const labels = new Map([
     'session.revoke-all',
     ['All sessions revoked', 'Bulk session revocation failed'],
   ],
-  ['invitation.create', ['Team invitation sent', 'Invitation failed']],
+  ['invitation.create', ['Team invitation created', 'Invitation failed']],
   ['invitation.resend', ['Team invitation resent', 'Invitation resend failed']],
   ['invitation.revoke', ['Invitation revoked', 'Invitation revocation failed']],
   [
