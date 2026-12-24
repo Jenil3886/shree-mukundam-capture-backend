@@ -19,15 +19,16 @@ origin. Run `npm run build` then `npm start`. Mail and Cloudinary can be left
 blank for a PDF test using an existing synthetic account. Neither command
 derives credentials or a database name from the mode.
 
-| Variable | Use |
-| --- | --- |
-| `QUOTATION_STORAGE_DIR` | Optional absolute directory in development. In production, set this to an existing, writable private persistent directory to enable the runtime. |
-| `QUOTATION_CHROME` | Optional executable override, with browser discovery as the default. |
-| `STUDIO_STRUCTURED_ESTIMATES` | Existing independent opt-in for structured estimate operations. |
-| `STUDIO_PUBLIC_PACKAGES` | Existing website catalogue visibility control. |
-| `STUDIO_ORIGIN` | In production, the existing canonical HTTPS origin serving the backend's `/quotation` portal. Development portal links use the loopback backend origin and its configured port. |
+| Variable                      | Use                                                                                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `QUOTATION_STORAGE_DIR`       | Optional absolute directory in development. In production, set this to an existing, writable private persistent directory to enable the runtime. |
+| `QUOTATION_CHROME`            | Optional executable override, with browser discovery as the default.                                                                             |
+| `STUDIO_STRUCTURED_ESTIMATES` | Existing independent opt-in for structured estimate operations.                                                                                  |
+| `STUDIO_PUBLIC_PACKAGES`      | Existing website catalogue visibility control.                                                                                                   |
+| `QUOTATION_ORIGIN`            | Backend portal origin, `https://shree-capture-api.onrender.com` in production and `http://localhost:3001` in development. Independent of Studio. |
+| `QUOTATION_REQUIRED`          | Set `1` in production to fail startup when the portal origin or persistent archive is missing.                                                   |
 
-Remove `STUDIO_QUOTATIONS_LOCAL`, `QUOTATION_ORIGIN`,
+Remove `STUDIO_QUOTATIONS_LOCAL`,
 `QUOTATION_RENDERER_VERSION`, `QUOTATION_LOGO`, `QUOTATION_SERIF`,
 `QUOTATION_SANS`, and `QUOTATION_GUJARATI` after switching to the packaged
 runtime. Preserve the existing archive directory through `QUOTATION_STORAGE_DIR`
@@ -37,17 +38,13 @@ archive bytes before pointing the service at the new mount.
 ## Render deployment
 
 For an API-only service, the build is `npm ci --include=dev && npm run build`
-and the start command is `npm start`. The existing same-origin hosting option
-also builds the frontend bundles as described in [the hosting guide](RENDER-SAME-ORIGIN.md).
-That is a hosting choice. The API's PDF assets and browser have no frontend
-build dependency.
+and the start command is `npm start`. See [the hosting guide](RENDER-SAME-ORIGIN.md).
+The API has no frontend build dependency.
 
 Use a Linux image with system Chromium, its sandbox package, and its shared
 libraries installed. `Dockerfile.documents` provides the backend-only Docker
 variant using Debian's package manager and a non-root user. For Render Docker,
-select that Dockerfile and keep its default start command. For a deployment that
-also serves the hosted frontends, retain its existing frontend build step and
-make those bundles available separately. A native Node runtime is suitable
+select that Dockerfile and keep its default start command. A native Node runtime is suitable
 when a maintained, sandboxed Chromium installation is already available on
 `PATH` or via `QUOTATION_CHROME`. The image or runtime must permit Chromium's
 sandbox. Verify this on staging before rollout.

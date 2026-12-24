@@ -8,8 +8,8 @@ import test from 'node:test';
 import express from 'express';
 import { MongoClient } from 'mongodb';
 import sharp from 'sharp';
-import { createApp } from '../server/app.js';
-import { mountHostedFrontends } from '../server/hostedFrontends.js';
+import { createApp } from './frontendFixture.js';
+import { mountHostedFrontends } from './frontendFixture.js';
 import { studioCollections } from '../server/database.js';
 import { hashPassword } from '../server/password.js';
 
@@ -309,5 +309,95 @@ test(
       await client.close();
       await rm(root, { recursive: true, force: true });
     }
+  },
+);
+
+test(
+  'dedicated API redirects legacy UI only and keeps the independent quotation portal',
+  { skip: !process.env.IAM_TEST_MONGODB_URI },
+  async (t) => {
+    const { createApp: createApi } = await import('../server/app.js');
+    const mongo = await MongoClient.connect(process.env.IAM_TEST_MONGODB_URI!);
+    const db = mongo.db('crew_test_' + randomUUID().replaceAll('-', ''));
+    const apiOrigin = 'https://api.example.test',
+      studioOrigin = 'https://studio.example.test';
+    const app = await createApi({
+      db,
+      auth: {
+        origin: 'https://public.example.test',
+        studioOrigin,
+        secure: true,
+        sameSite: 'lax',
+      },
+      workspaceAccess: { adminEmails: new Set() },
+      quotationRuntime: {
+        origin: apiOrigin,
+        renderer: {
+          version: 'synthetic',
+          async render() {
+            throw Error('No document generation requested');
+          },
+        },
+        storage: {
+          async read() {
+            throw Error();
+          },
+          async find() {
+            return undefined;
+          },
+          async putOnce(key, bytes) {
+            return { bytes, version: key };
+          },
+        },
+      },
+    });
+    const { server, base } = await listen(app);
+    t.after(async () => {
+      app.emit('shutdown');
+      server.closeAllConnections();
+      server.close();
+      await db.dropDatabase();
+      await mongo.close();
+    });
+    for (const path of [
+      '/',
+      '/studio/login?next=%2Fdashboard',
+      '/settings/backups',
+      '/portfolio/?edit=1',
+    ]) {
+      const response = await fetch(base + path, {
+        redirect: 'manual',
+        headers: { Accept: 'text/html' },
+      });
+      assert.equal(response.status, 302);
+      assert.equal(
+        response.headers.get('location'),
+        new URL(path, studioOrigin).href,
+      );
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+    }
+    assert.equal((await fetch(base + '/assets/not-a-frontend.js')).status, 404);
+    assert.equal((await fetch(base + '/api/missing')).status, 404);
+    assert.match(
+      (await fetch(base + '/api/missing')).headers.get('content-type')!,
+      /json/,
+    );
+    assert.equal((await fetch(base + '/quotation')).status, 200);
+    assert.match(
+      await (await fetch(base + '/studio/app/sw.js')).text(),
+      /unregister/,
+    );
+    const post = (origin: string) =>
+      fetch(base + '/api/quotation/view', {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + 'a'.repeat(43),
+        },
+        body: '{}',
+      });
+    assert.equal((await post(studioOrigin)).status, 403);
+    assert.equal((await post(apiOrigin)).status, 404);
   },
 );

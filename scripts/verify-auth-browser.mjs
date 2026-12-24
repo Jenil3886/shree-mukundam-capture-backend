@@ -1,11 +1,20 @@
-/* global console, document, Event, process, window */
-import { createServer } from 'node:https';
-import { readFile } from 'node:fs/promises';
+/* global URL, fetch, console, document, Event, process, window */
+import { createServer, request as httpsRequest } from 'node:https';
+import {
+  readFile,
+  realpath,
+  mkdtemp,
+  mkdir,
+  writeFile,
+  rm,
+} from 'node:fs/promises';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes, createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 
@@ -17,6 +26,13 @@ const { chromium } = requireStudio('playwright-core');
 const { MongoClient } = requireBackend('mongodb');
 const sharp = requireBackend('sharp');
 const { createApp } = await import(pathToFileURL(resolve('server/app.ts')));
+const express = requireBackend('express');
+const { mountHostedFrontends } = await import(
+  pathToFileURL(resolve('tests/frontendFixture.ts'))
+);
+const { blankWorkspace } = await import(
+  pathToFileURL(resolve('server/workspaceCommands.ts'))
+);
 const { hashPassword } = await import(
   pathToFileURL(resolve('server/password.ts'))
 );
@@ -25,6 +41,7 @@ const {
   AUTH_TEST_FRONTENDS,
   AUTH_TEST_TLS_DIR,
   IAM_TEST_MONGODB_URI,
+  AUTH_TEST_ARTIFACTS,
 } = process.env;
 if (
   !STUDIO_TEST_CHROME ||
@@ -35,11 +52,41 @@ if (
   throw new Error(
     'Set STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS, AUTH_TEST_TLS_DIR and IAM_TEST_MONGODB_URI. See AUTHENTICATION-ARCHITECTURE.md.',
   );
+const { isLoopbackMongoUri } = await import(
+  pathToFileURL(resolve('server/environment.ts'))
+);
+if (!isLoopbackMongoUri(IAM_TEST_MONGODB_URI))
+  throw new Error(
+    'HTTPS verification requires a disposable loopback replica set.',
+  );
 const tls = {
   key: await readFile(resolve(AUTH_TEST_TLS_DIR, 'key.pem')),
   cert: await readFile(resolve(AUTH_TEST_TLS_DIR, 'cert.pem')),
 };
-const publicOrigin = 'https://public.example.test';
+const publicServer = createServer(tls, (_req, res) =>
+  res.end('<!doctype html><title>Public fixture</title>'),
+);
+publicServer.listen(0, '127.0.0.1');
+await once(publicServer, 'listening');
+const publicOrigin =
+  'https://public.example.test:' + publicServer.address().port;
+const apiServer = createServer(tls);
+apiServer.listen(0, '127.0.0.1');
+await once(apiServer, 'listening');
+const apiPort = apiServer.address().port;
+const apiOrigin = 'https://api.test:' + apiPort;
+const backupFolder = await mkdtemp(
+  resolve(await realpath(tmpdir()), 'shree-proxy-backup-'),
+);
+for (const dir of ['archives', 'scratch', 'documents'])
+  await mkdir(resolve(backupFolder, dir), { mode: 0o700 });
+await writeFile(resolve(backupFolder, 'key'), randomBytes(32).toString('hex'), {
+  mode: 0o600,
+});
+await writeFile(resolve(backupFolder, 'uri'), IAM_TEST_MONGODB_URI, {
+  mode: 0o600,
+});
+
 const server = createServer(tls);
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -50,6 +97,7 @@ const db = client.db('iam_browser_' + randomUUID().replaceAll('-', ''));
 const email = 'hosted.owner@example.test';
 const password = 'Fixture-password-123!';
 let browser;
+let app;
 let outage = false;
 let sessionReads = 0;
 let mutate = 0;
@@ -66,7 +114,29 @@ try {
     createdAt: new Date(),
     passwordHash: await hashPassword(password),
   });
-  const app = await createApp({
+  await db.collection('workspaceData').insertOne({
+    _id: 'studio',
+    revision: 1,
+    data: blankWorkspace(),
+    replays: [],
+  });
+  const capture = JSON.parse(
+    execFileSync(process.execPath, ['scripts/backup.mjs', 'backup'], {
+      env: {
+        PATH: process.env.PATH,
+        SHREE_BACKUP_DESTINATION: resolve(backupFolder, 'archives'),
+        SHREE_BACKUP_KEY_FILE: resolve(backupFolder, 'key'),
+        SHREE_BACKUP_SCRATCH: resolve(backupFolder, 'scratch'),
+        SHREE_BACKUP_DOCUMENTS: resolve(backupFolder, 'documents'),
+        SHREE_BACKUP_MONGO_URI_FILE: resolve(backupFolder, 'uri'),
+        SHREE_BACKUP_MONGO_DB: db.databaseName,
+        SHREE_BACKUP_WRITERS_STOPPED: 'yes',
+      },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }),
+  );
+  app = await createApp({
     db,
     auth: {
       origin: publicOrigin,
@@ -83,9 +153,18 @@ try {
         },
       },
     },
-    hostedFrontends: {
-      studio: resolve(AUTH_TEST_FRONTENDS, 'studio'),
-      portfolio: resolve(AUTH_TEST_FRONTENDS, 'portfolio'),
+    backupOptions: {
+      locations: [
+        {
+          name: 'Synthetic archive',
+          path: resolve(backupFolder, 'archives'),
+          type: 'Local',
+        },
+      ],
+      key: resolve(backupFolder, 'key'),
+      scratch: resolve(backupFolder, 'scratch'),
+      minimum: 1,
+      days: 0,
     },
     storage: {
       async upload(bytes) {
@@ -100,6 +179,12 @@ try {
       async remove() {},
     },
   });
+  apiServer.on('request', app);
+  const frontend = express();
+  mountHostedFrontends(frontend, {
+    studio: resolve(AUTH_TEST_FRONTENDS, 'studio'),
+    portfolio: resolve(AUTH_TEST_FRONTENDS, 'portfolio'),
+  });
   server.on('request', (req, res) => {
     if (req.url === '/api/workspace/session') {
       sessionReads++;
@@ -112,12 +197,36 @@ try {
         return;
       }
     }
-    app(req, res);
+    if (!req.url.startsWith('/api/')) {
+      frontend(req, res);
+      return;
+    }
+    // Test relay models the static rewrite. No buffering or credential rewriting.
+    const upstream = httpsRequest(
+      {
+        hostname: '127.0.0.1',
+        port: apiPort,
+        path: req.url,
+        method: req.method,
+        headers: { ...req.headers, host: new URL(apiOrigin).host },
+        rejectUnauthorized: false,
+      },
+      (answer) => {
+        res.writeHead(answer.statusCode, answer.headers);
+        answer.pipe(res);
+      },
+    );
+    upstream.on('error', () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    res.once('close', () => upstream.destroy());
+    req.pipe(upstream);
   });
   browser = await chromium.launch({
     executablePath: STUDIO_TEST_CHROME,
     args: [
-      '--host-resolver-rules=MAP studio.test 127.0.0.1',
+      '--host-resolver-rules=MAP studio.test 127.0.0.1, MAP api.test 127.0.0.1, MAP public.example.test 127.0.0.1',
       '--test-third-party-cookie-phaseout',
     ],
   });
@@ -159,6 +268,63 @@ try {
   assert.equal(
     await page.evaluate(() => document.cookie.includes('__Host-workspace')),
     false,
+  );
+  assert.equal(new URL(page.url()).origin, host);
+  const inventory = await (
+    await page.request.get(host + '/api/workspace/backups')
+  ).json();
+  assert.equal(inventory.summary.count, 1);
+  const archive = inventory.items[0];
+  assert.equal(
+    (
+      await page.request.post(
+        host + '/api/workspace/backups/' + archive.token + '/verify',
+        { headers: { Origin: host }, data: {} },
+      )
+    ).status(),
+    200,
+  );
+  const encrypted = await page.request.get(
+    host + '/api/workspace/backups/' + archive.token + '/download',
+  );
+  assert.match(encrypted.headers()['cache-control'], /no-store/);
+  assert.equal(
+    createHash('sha256')
+      .update(await encrypted.body())
+      .digest('hex'),
+    capture.archiveSha256,
+  );
+  assert.equal(
+    (
+      await page.request.post(apiOrigin + '/api/workspace/login', {
+        headers: { Origin: 'https://unrelated.test' },
+        data: { email, password },
+      })
+    ).status(),
+    403,
+  );
+  const anonymous = await context.newPage();
+  await anonymous.goto(publicOrigin);
+  const publicResult = await anonymous.evaluate(async (origin) => {
+    const response = await fetch(origin + '/api/packages?page=1', {
+      credentials: 'omit',
+    });
+    return {
+      status: response.status,
+      type: response.headers.get('content-type'),
+    };
+  }, apiOrigin);
+  assert.equal(publicResult.status, 200);
+  await anonymous.close();
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+      width,
+    );
+  }
+  console.log(
+    'Independent HTTPS Studio → proxy → API verified cookies, encrypted archive checksum, private cache headers, CSRF and public cross-origin data.',
   );
   await page.reload();
   await name.fill('Fixture draft retained through outage');
@@ -214,7 +380,7 @@ try {
     'Fixture draft retained through outage',
   );
   console.log(
-    'Chrome verified a closed backend listener and recovery on the same port.',
+    'Chrome verified a closed Studio ingress listener and recovery on the same port.',
   );
 
   const second = await context.newPage();
@@ -252,6 +418,36 @@ try {
   console.log(
     'Chrome opened the business module routes in an authenticated owner session.',
   );
+
+  if (AUTH_TEST_ARTIFACTS) {
+    await mkdir(AUTH_TEST_ARTIFACTS, { recursive: true });
+    await second.goto(host + '/settings/backups');
+    await second
+      .getByRole('heading', { name: 'Backup & Recovery', exact: true })
+      .waitFor();
+    await second
+      .getByText('Synthetic archive', { exact: true })
+      .first()
+      .waitFor();
+    for (const [label, width, height, appearance] of [
+      ['desktop-light', 1440, 1100, 'light'],
+      ['mobile-dark', 390, 844, 'dark'],
+    ]) {
+      await second.setViewportSize({ width, height });
+      await second.evaluate((value) => {
+        document.documentElement.dataset.appearance = value;
+      }, appearance);
+      assert.ok(
+        await second.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      );
+      await second.screenshot({
+        path: resolve(AUTH_TEST_ARTIFACTS, label + '.png'),
+        fullPage: width > 600,
+      });
+    }
+  }
 
   const editor = await context.newPage();
   editor.setDefaultTimeout(12_000);
@@ -432,8 +628,14 @@ try {
   );
 } finally {
   await browser?.close();
+  app?.emit('shutdown');
+  apiServer.closeAllConnections();
+  apiServer.close();
+  publicServer.closeAllConnections();
+  publicServer.close();
   server.closeAllConnections();
   server.close();
   await db.dropDatabase().catch(() => undefined);
   await client.close();
+  await rm(backupFolder, { recursive: true, force: true });
 }

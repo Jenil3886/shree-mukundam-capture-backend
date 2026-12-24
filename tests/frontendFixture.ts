@@ -91,3 +91,25 @@ export function mountHostedFrontends(app: Express, assets: HostedFrontends) {
   });
   app.use(studio);
 }
+
+// Test-only composition. The production API never serves a frontend bundle.
+import { createApp as createApi } from '../server/app.js';
+export async function createApp(
+  options: Parameters<typeof createApi>[0] & {
+    hostedFrontends?: HostedFrontends;
+  },
+) {
+  const { hostedFrontends, ...apiOptions } = options;
+  const api = await createApi(apiOptions);
+  if (!hostedFrontends) return api;
+  const app = express();
+  app.locals = api.locals;
+  app.use((req, res, next) =>
+    /^\/(?:api|quotation|healthz|readyz|livez)(?:[/?]|$)/.test(req.url)
+      ? api(req, res, next)
+      : next(),
+  );
+  mountHostedFrontends(app, hostedFrontends);
+  app.once('shutdown', () => api.emit('shutdown'));
+  return app;
+}

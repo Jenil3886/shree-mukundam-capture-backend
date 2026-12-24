@@ -1,3 +1,4 @@
+import { retireLegacyWorker } from './legacyFrontend.js';
 import { environmentMode, isProduction } from './environment.js';
 import type { createClientEnquiryPilot } from './clientEnquiryPilot.js';
 import { issueInvitation } from './invitation.js';
@@ -18,10 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { errorDetails, serviceLog } from './serviceLog.js';
 import { backupManagement, type BackupConfig } from './backupManagement.js';
 import { systemHealth } from './systemHealth.js';
-import {
-  mountHostedFrontends,
-  type HostedFrontends,
-} from './hostedFrontends.js';
+
 import express, { type ErrorRequestHandler } from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
@@ -49,7 +47,6 @@ export async function createApp({
   workspaceAccess,
   storage,
   trustProxy = 0,
-  hostedFrontends,
   clientEnquiryPilot,
   clientEnquiryCandidate = false,
   clientEnquiryEpoch,
@@ -65,7 +62,6 @@ export async function createApp({
   workspaceAccess: WorkspaceAccessOptions;
   storage?: PhotoStorage;
   trustProxy?: number;
-  hostedFrontends?: HostedFrontends;
   clientEnquiryCandidate?: boolean;
   clientEnquiryEpoch?: number;
   clientEnquiryPilot?: ReturnType<typeof createClientEnquiryPilot>;
@@ -251,7 +247,7 @@ export async function createApp({
   }
   const workspace = workspaceAuth(
     collections,
-    { ...auth, portfolioOnStudioOrigin: Boolean(hostedFrontends) },
+    { ...auth, portfolioOnStudioOrigin: true },
     db.client,
     workspaceAccess,
   );
@@ -560,7 +556,21 @@ export async function createApp({
     res.status(404).json({ message: 'Endpoint not found.' }),
   );
 
-  if (hostedFrontends) mountHostedFrontends(app, hostedFrontends);
+  retireLegacyWorker(app, auth.studioOrigin);
+  // Only named legacy frontend locations redirect. API and quotation routes
+  // have already been handled above. Never turn unknown API errors into HTML.
+  app.use((req, res, next) => {
+    if (!['GET', 'HEAD'].includes(req.method) || !auth.studioOrigin)
+      return next();
+    if (
+      !/^\/(?:$|studio(?:\/|$)|portfolio(?:\/|$)|dashboard(?:\/|$)|settings(?:\/|$)|profile(?:\/|$)|estimates(?:\/|$)|clients(?:\/|$)|bookings(?:\/|$)|payments(?:\/|$)|documents(?:\/|$)|team(?:[-/]|$)|calendar(?:\/|$)|assignments(?:\/|$)|delivery(?:\/|$)|expenses(?:\/|$)|profit-loss(?:\/|$)|activity-log(?:\/|$)|enquiries(?:\/|$)|media(?:\/|$))/.test(
+        req.path,
+      )
+    )
+      return next();
+    res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+    res.redirect(302, new URL(req.originalUrl, auth.studioOrigin).href);
+  });
 
   const handleError: ErrorRequestHandler = (error, _req, res, _next) => {
     if (res.headersSent) {

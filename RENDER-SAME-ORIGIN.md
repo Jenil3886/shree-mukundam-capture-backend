@@ -1,280 +1,251 @@
-# First-party Studio on Render
+# Three-service hosting and coordinated release
 
-The production sign-in loop occurred when the Studio at
-`studio-shreecapture.onrender.com` used a cross-site fetch to
-`shree-capture-api.onrender.com`. Chrome excludes the host-only
-`SameSite=Lax` cookie from that cross-site login response. Keep
-`SameSite=Lax`, `Secure`, `HttpOnly`, `Path=/` and no `Domain` attribute.
+This guide supersedes the former API-hosted Studio architecture. These are
+reviewable local changes. No production configuration or deployment has been applied.
 
-## Choice of hosting
+## Architecture
 
-On the existing Studio Static Site, both `/api/workspace/session` and
-`/api/photos` returned 404 during validation. There was no live API rewrite
-to exercise. Render documents external static rewrites and forwarding of
-request bodies and cookies, but the available deployment does not establish
-response-cookie handling and unbuffered event streaming through that route.
-Do not add an unverified proxy to production.
+Before, Studio's Render build emitted a redirect to the API, the entry point
+also canonicalized to the API, and Express served both frontend bundles.
+Frontend workflows invoked the API deploy hook. Backend-generated account links
+used the API as `STUDIO_ORIGIN`. The official Studio origin then failed the exact
+origin check with 403. Changing SameSite alone cannot make cross-site cookies
+reliable on Render's separate public-suffix domains.
 
-Use the existing Express Web Service as the canonical authenticated host. No
-additional service or domain is required.
+After, exactly three services remain.
 
-| URL                                                        | Served by                             |
-| ---------------------------------------------------------- | ------------------------------------- |
-| `https://shree-capture-api.onrender.com/studio/login`      | Studio SPA                            |
-| `https://shree-capture-api.onrender.com/dashboard`         | Studio SPA                            |
-| `https://shree-capture-api.onrender.com/portfolio/?edit=1` | In-context portfolio editor           |
-| `https://shree-capture-api.onrender.com/api/…`             | Existing Express API                  |
-| `https://shree-capture.onrender.com/`                      | Existing public portfolio Static Site |
+| Browser URL                                | Responsibility                                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `https://shree-capture.onrender.com`       | Public SEO website. Anonymous requests go directly to API.                                             |
+| `https://studio-shreecapture.onrender.com` | Full Studio SPA, PWA and existing private `/portfolio/` editor. Browser calls relative `/api`.         |
+| `https://shree-capture-api.onrender.com`   | All business logic, MongoDB access, providers, private files, backups, and public `/quotation` portal. |
 
-The hosted editor uses the same portfolio UI and placement IDs. Both private
-apps call the relative `/api` URL and share the same host-only cookie. Studio
-Workspace writes still require the exact Studio origin. Hosted portfolio writes
-add only that configured origin to the existing portfolio authentication
-allowlist, and photo and Studio permissions remain separate. The public enquiry
-form keeps the public origin. Its link from the editor preserves the existing
-selected category and story.
+Studio's edge rewrites `/api/*` to the dedicated API without redirecting the
+browser. No new app, server dependency, authentication token store or service
+has been added. Building the editor bundles existing website sources into the
+Studio static artifact. This is a frontend build dependency only. Pin
+`WEBSITE_GIT_REF` to the approved full website SHA. A website editor release
+needs a coordinated Studio rebuild; public-only releases do not redeploy API.
 
-## Render build and environment settings
+Host-only `__Host-workspace` cookies remain Secure, HttpOnly, SameSite=Lax,
+Path=/, without Domain. The browser owns them on Studio. The edge must pass
+Cookie and Set-Cookie unchanged. Exact Studio Origin, request body, status,
+content type, private cache headers and unbuffered streams must survive the
+rewrite. CORS and all backend permission, CSRF and password checks remain active.
+Do not rewrite Origin to the API, set cookie Domain, switch to token storage,
+or cache authenticated responses.
 
-The canonical Render production build fetches Studio and the public portfolio
-from their `Production` branches once per release, records both exact revisions,
-and builds them with their committed lockfiles. `STUDIO_GIT_REF` and
-`PORTFOLIO_GIT_REF` pin non-production builds. For a local rehearsal, point the script at already
-checked-out sources with `STUDIO_SOURCE_DIR` and `PORTFOLIO_SOURCE_DIR`.
+## Release gate
 
-Set `RENDER_STUDIO_DEPLOY_HOOK` in **Settings → Secrets and variables →
-Actions → Repository secrets** in both frontend GitHub repositories. Use the
-existing canonical API Web Service hook from **Render → shree-capture-api →
-Settings → Deploy Hook**. Store the hook directly in GitHub. Frontend CI
-triggers that service after its checks pass and verifies the commit on the
-canonical and static surfaces. Leave the static services on **On Commit**:
-waiting for the entire workflow would deadlock the job that verifies the
-static deploy. Gate static builds in Render by using
-`npm ci --include=dev && npm run lint && npm run build` in both services.
-Set the backend to **After CI Checks Pass**, using its independent verification
-workflow. Keep the root directory blank, branch `Production`, and no restrictive
-build filters on all three services.
+Render documents external rewrite destinations, URL preservation, resource
+precedence and ordered matching, but that is insufficient evidence for response
+cookies, streaming, disconnects, uploads, cache isolation and download behavior.
+A local three-origin HTTPS fixture passes the application contract; it does not
+certify Render's edge. Use isolated hosted staging with synthetic accounts and
+storage before production. No Render staging services were accessed or deployed
+in this implementation. If any required behavior fails, stop and report the
+blocker. Do not substitute another architecture without approval.
 
-For coordinated API changes, ship backward-compatible backend support first.
-Verify the backend revision, then push the frontend. Keep support for the old
-contract until all three live manifests agree with the intended release. For a
-rollback, use Render's existing release artifacts and check the full revision
-tuple. A rebuild of an older backend commit may resolve newer frontend tips.
+References [Render rewrites](https://render.com/docs/redirects-rewrites),
+[Render disks](https://render.com/docs/disks).
 
-Check the static sites at `https://studio-shreecapture.onrender.com/build-info.json`
-and `https://shree-capture.onrender.com/build-info.json`. In both static
-services' **Headers** settings, set `Cache-Control: no-cache` for
-`/build-info.json` and `/index.html`. In **Redirects/Rewrites**, save a
-**Rewrite** from `/*` to `/index.html` on each static service. A production
-probe found the public site's direct `/studio/login` route returning 404.
-Verify that path after saving the public site's rule.
+## Exact Render service configuration
 
-Open `https://shree-capture-api.onrender.com/build-info.json` to verify the
-resolved Studio, backend, and portfolio commits in the served release. The build
-info and HTML are served with `no-store`. Content-hashed assets are immutable.
+All repository roots remain blank, Node 24.24.0, branch/revision explicitly
+approved. Frontend GitHub workflows now verify their own repository and never
+invoke the API deploy hook. Remove obsolete `RENDER_STUDIO_DEPLOY_HOOK` repository
+secrets after approval. Configure Render auto-deploy deliberately; do not assume
+removing the workflow prevents Render's own auto-deploy.
 
-For PDF-enabled releases, also follow the [PDF runtime deployment guide](DOCUMENT-RUNTIME.md)
-and validate the browser sandbox and persistent archive on isolated staging.
+### Public website, existing Static Site
 
-**Existing API Web Service** (`shree-capture-api`):
+- Build `npm ci --include=dev && npm run lint && npm run build`
+- Publish `dist`. No start command or server health-check path.
+- Use `.env.production.example` in the website repo for non-secret values.
+- Preserve `VITE_SITE_URL`, verification tokens, canonical host, public photography,
+  sitemap, robots and route prerendering. The committed example is the default host.
+- Update `VITE_API_BASE_URL=https://shree-capture-api.onrender.com/api`,
+  `VITE_STUDIO_URL=https://studio-shreecapture.onrender.com`,
+  `VITE_PORTFOLIO_EDITOR_URL=https://studio-shreecapture.onrender.com/portfolio/`,
+  `VITE_PUBLIC_SITE_URL=https://shree-capture.onrender.com`.
+- Remove obsolete `VITE_STUDIO_CANONICAL_URL`, if present.
+- Preserve the explicit route rewrite list in the website README, including
+  `/packages/shared` and `/studio/login`. Do not introduce a catch-all 200 rewrite
+  that breaks unknown-path SEO 404s.
+- Apply noindex to `/studio/login`, revalidate HTML, sitemap, robots and build info.
+  Fingerprinted `/assets/*` may remain immutable.
 
-- Build Command: `npm ci --include=dev && npm run build && sh scripts/build-hosted-frontends.sh`
-- Start Command: `npm start`
-- Health Check Path: `/healthz`
-- Set `NODE_VERSION=24.24.0` or use the repo’s `.node-version` with no conflicting dashboard override. Retain the existing MongoDB, SMTP and Cloudinary settings.
-- Set the following variables:
+### Studio, existing Static Site
 
-```dotenv
-NODE_ENV=production
-NODE_VERSION=24.24.0
-STUDIO_ORIGIN=https://shree-capture-api.onrender.com
-SITE_ORIGIN=https://shree-capture.onrender.com
-SESSION_COOKIE_SAME_SITE=lax
-TRUST_PROXY_HOPS=1
-HOSTED_FRONTENDS_DIR=build/frontends
-```
+- Build `npm ci --include=dev && npm run lint && npm run build:site`
+- Publish `dist`. No start command or server health-check path.
+- Add/update `VITE_API_BASE_URL=/api`,
+  `VITE_PORTFOLIO_URL=https://shree-capture.onrender.com`,
+  `STUDIO_PUBLIC_ORIGIN=https://studio-shreecapture.onrender.com` and
+  `VITE_PORTFOLIO_EDITOR_URL=https://studio-shreecapture.onrender.com/portfolio/`.
+- Add `WEBSITE_GIT_REF=<approved full 40-character website commit SHA>`.
+  `build:site` fetches this existing public repository. No secret is required.
+- Remove `VITE_STUDIO_CANONICAL_URL`, any API-host canonical setting, and
+  `WEBSITE_SOURCE_DIR` (local build rehearsal only).
+- Preserve optional frontend error reporting preferences. No backend secrets here.
 
-Keep `PORT` managed by Render and use `HOST=0.0.0.0` (the default). Preserve
-`MONGODB_URI`, `MONGODB_DB`, the approved `STUDIO_ADMIN_EMAILS`, `SMTP_URL`,
-`SMTP_FROM` and the three `CLOUDINARY_*` variables in the API service.
-The database must support MongoDB transactions. Use a separate database and test
-credentials on staging. Configure a verified SMTP sender and disable click
-tracking on setup, reset and invitation links so their fragments survive.
-Render Free blocks outbound SMTP on ports 25, 465 and 587. If your existing
-provider supports STARTTLS on 2525, use
-`SMTP_URL=smtp://USER:PASSWORD@SMTP_HOST:2525` and verify actual delivery on
-staging. Paid instances can use implicit TLS on 465 or STARTTLS on 587.
-URL-encode the credentials. A free service can take about a minute to wake
-after idling. Wait for readiness before trying again. [Render Free plan limits](https://render.com/docs/free)
+Apply these **Rewrite** rules in order. The first rule must be external and
+must not be a Redirect. `render.yaml` is a reviewable specification; importing
+it is not necessary and must not create duplicate services.
 
-The build script sets the two hosted frontends' `VITE_API_BASE_URL=/api`.
-It also sets Studio's public website and editor links and the editor's
-`/portfolio/` asset and routing base. No external proxy rule is needed on the
-Web Service. Leave `HOSTED_FRONTENDS_DIR` unset on local API development.
+| Source         | Destination                                    |
+| -------------- | ---------------------------------------------- |
+| `/api/*`       | `https://shree-capture-api.onrender.com/api/*` |
+| `/portfolio/*` | `/portfolio/index.html`                        |
+| `/*`           | `/index.html`                                  |
 
-**Public Portfolio Static Site** (`shree-capture`)
+Render serves existing files first. Do not package an `api` directory. Apply
+`Cache-Control: private, no-store` to `/api/*`, `X-Robots-Tag: noindex, nofollow`
+to `/*`, `Cache-Control: no-store` to `/studio/app/sw.js`, and
+`Content-Type: application/manifest+json` to `/studio/app/studio.webmanifest`.
+Use `Cache-Control: no-store` for `/index.html`, `/portfolio/index.html` and `/build-info.json`.
+Preserve the former frontend security headers on Studio `/*` using
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and the existing
+report-only CSP shown verbatim in `render.yaml`. Do not replace it with a weaker
+policy or unexpectedly enforce a new policy in this hosting change.
+The PWA manifest and worker remain scoped to Studio's `/studio/app/`.
+Do not expand worker caching to API requests or private account data.
 
-Use `npm ci --include=dev && npm run lint && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Keep the `/*` → `/index.html`
-SPA rewrite. Set:
+### API, existing dedicated Web Service
 
-```dotenv
-VITE_API_BASE_URL=https://shree-capture-api.onrender.com/api
-VITE_STUDIO_URL=https://shree-capture-api.onrender.com
-VITE_PORTFOLIO_EDITOR_URL=https://shree-capture-api.onrender.com/portfolio/
-```
+- Native Node build `npm ci --include=dev && npm run build`
+- Native start `npm start`. Publish directory not applicable.
+- Health check `/readyz` (`/healthz` remains equivalent), liveness `/livez`.
+- Remove the `sh scripts/build-hosted-frontends.sh` build suffix.
+- Remove `HOSTED_FRONTENDS_DIR`, `STUDIO_GIT_REF`, `PORTFOLIO_GIT_REF`,
+  `STUDIO_SOURCE_DIR`, `PORTFOLIO_SOURCE_DIR`, and frontend `VITE_*` settings.
+- Update `STUDIO_ORIGIN` and `STUDIO_APP_URL` to
+  `https://studio-shreecapture.onrender.com`.
+- Preserve `SITE_ORIGIN=https://shree-capture.onrender.com`, existing MongoDB
+  URI/database, Owner allowlist, SMTP, Cloudinary, cookie and authorization settings,
+  feature flags, backup paths, encryption keys, status files and retention policy.
+- Use `NODE_ENV=production`, `HOST=0.0.0.0`, `SESSION_COOKIE_SAME_SITE=lax`.
+  Render provides `PORT`. Keep the existing audited `TRUST_PROXY_HOPS=1` only
+  if the observed chain is still one trusted hop. Verify actual forwarded chain
+  from direct and rewritten requests in staging before changing this value.
+  Do not trust arbitrary forwarded origins or all proxy hops.
+- Add `QUOTATION_ORIGIN=https://shree-capture-api.onrender.com` and
+  `QUOTATION_REQUIRED=1`. Preserve `QUOTATION_STORAGE_DIR` pointing at the
+  actual existing private persistent archive. The example `/var/data/shree-documents`
+  is for a correctly provisioned mount, never a reason to switch away from an
+  archive containing historical PDFs.
+- Preserve/validate `QUOTATION_CHROME` as an executable installed on that runtime.
+  The existing `Dockerfile.documents` supplies sandboxed system Chromium and a
+  non-root user. If that Docker runtime is already used, Dockerfile path is
+  `Dockerfile.documents`, build context `.`, command `npm start` (default CMD),
+  no dashboard Node build command or publish directory. If currently native,
+  first validate its maintained Chromium installation. Any runtime conversion
+  needs separate approval. Never add `--no-sandbox` to bypass a failed preflight.
+- Mount storage outside static roots, writable by the service user. Persistent
+  disks require an appropriate paid service. Reuse the existing disk and keys.
+  No automatic backup scheduling or deletion is enabled by this change.
 
-Leave `VITE_PUBLIC_SITE_URL` unset here. Keep the existing build, public URL and
-SPA routing. The old public `/studio/login` route hands off to the editor host.
-Public photography, enquiries and SEO routes continue to use the public site.
+`QUOTATION_ORIGIN` separates customer portal URLs from Studio account links.
+With required quotation configuration, missing storage/origin fails readiness
+instead of silently dropping `/quotation`. Preflight renders a test document and
+checks storage before ready. Existing PDF bytes, grants and tokens are untouched.
+Never replace historical artifacts with newly generated PDFs.
 
-**Legacy Studio Static Site** (`studio-shreecapture`)
+## Development templates and startup
 
-Use `npm ci --include=dev && npm run lint && npm run build`, set `NODE_VERSION=24.24.0`, and publish `dist`. Studio access now uses the Express service directly. Keep the legacy Static Site active as a compatibility handoff for saved bookmarks and issued links.
+Use each repo's `.env.example` as a reference. Do not overwrite an existing `.env`.
+Backend uses development mode, port 3001, an explicit loopback MongoDB replica set,
+`SITE_ORIGIN=http://localhost:5175`, `STUDIO_ORIGIN=http://localhost:5181`,
+`QUOTATION_ORIGIN=http://localhost:3001`. Keep actual local database, key and
+backup paths. Both frontends use `VITE_API_BASE_URL=http://localhost:3001/api`.
+Website uses `VITE_STUDIO_URL=http://localhost:5181`; Studio uses
+`VITE_PORTFOLIO_URL=http://localhost:5175`. In each of the three existing terminals,
+run `npm run dev`. Ports stay 5175, 5181, 3001 respectively. No shared launcher.
 
-- Keep a **Rewrite** from `/*` to `/index.html` for existing bookmarks and email links.
-- The build recognizes the legacy Render hostname and publishes a small handoff
-  page instead of a Studio application bundle. It forwards paths, query
-  parameters, and fragments to the canonical host, including token fragments
-  in older invitation and reset links.
-- The canonical Studio link is `https://shree-capture-api.onrender.com/studio/login`.
+## Compatibility and PWA
 
-Vite variables are build-time settings. Rebuild the affected Static Sites after
-changing their variables. Use one approved roll out, with the hosted API and
-frontends smoke-tested before enabling the two public handoffs. An old browser
-session on a different host does not transfer; users sign in once at the
-canonical origin.
+The API sends temporary 302 redirects for named legacy Studio GET/HEAD paths to
+the configured official origin, preserving path and query. Browser redirect
+fragment inheritance preserves password/invitation fragments. API, quotation,
+readiness and missing asset routes retain their dedicated behavior. Unknown
+backend routes are 404, with no frontend SPA fallback.
 
-## Dashboard cleanup and existing links
+The legacy API `/studio/app/sw.js` serves a non-caching retirement worker,
+deleting only its own `shree-studio-static-*` caches and unregistering itself.
+It does not force navigation or delete drafts, unrelated caches or business data.
+Users finish any unsaved work, open the official Studio, sign in again and
+reinstall the PWA there if needed. Cookies and installed apps do not migrate
+between hosts. Keep compatibility redirects through the agreed transition period.
 
-- Remove `VITE_PUBLIC_SITE_URL` and `VITE_STUDIO_CANONICAL_URL` from the public
-  Static Site if present. Keep its absolute API URL. Public photo reads and
-  enquiry submissions are anonymous, and the API allows the configured
-  public origin for those requests. Keep production photography URLs and route paths on that site. The live
-  `/robots.txt` and `/sitemap.xml` both returned 404 before the rollout. This
-  release adds no SEO assets.
-- On the legacy Static Site, keep the canonical handoff URL. Old
-  `VITE_API_BASE_URL`, `VITE_PORTFOLIO_URL` and `VITE_PORTFOLIO_EDITOR_URL`
-  values are unnecessary for the handoff build and can be removed.
-- Remove any dashboard values for `STUDIO_SOURCE_DIR` and
-  `PORTFOLIO_SOURCE_DIR` from the API service. Those are local rehearsal
-  overrides. The hosted build script supplies its own frontend variables.
-  Keep `SESSION_COOKIE_SAME_SITE=lax` and the application’s existing
-  database, mail and storage credentials on the production API only.
-- The API generates new reset and invitation links from `STUDIO_ORIGIN`.
-  Previously issued links reach the legacy SPA rewrite, then use a browser
-  handoff that retains the path, query and token fragment. Token expiry,
-  single-use behavior and existing stored accounts still apply. Existing
-  cross-origin cookies stay on their original host, so users sign in again.
+## Coordinated deployment after separate approval
 
-## Isolated Render rehearsal
-
-1. Use branch `release/render-qa` in all three repositories for this
-   rehearsal. Keep the production services on their current revisions and
-   branches. Before a separately approved production rollout, record the
-   successful deploys, environment values and rewrite rules, and set
-   **Auto-Deploy → Off** before publishing to any linked production branch.
-   Keep secrets in the dashboard.
-2. Use existing isolated Render QA services if available. Otherwise use a
-   temporary **Free Web Service** and **Free Static Site** for the rehearsal.
-   Suggested names are `shree-capture-api-qa` and `shree-capture-public-qa`.
-   Replace the examples below if Render assigns different hostnames.
-   Set the public QA service’s **Headers** rule to path `/*`, name
-   `X-Robots-Tag`, value `noindex, nofollow`.
-3. Apply the same build, start and health settings as above. Set these QA
-   values on the QA API Web Service:
-
-   ```dotenv
-   STUDIO_ORIGIN=https://shree-capture-api-qa.onrender.com
-   SITE_ORIGIN=https://shree-capture-public-qa.onrender.com
-   MONGODB_DB=shree_capture_release_qa
-   STUDIO_GIT_REF=6e0d553462067d6fb0e4ff859bbd2807c1c30bac
-   PORTFOLIO_GIT_REF=75fa715e6ff98132fdcda8d0791dddca11dec3d8
-   ```
-
-   Set `MONGODB_URI` to a replica-set connection with access limited to the
-   QA database. Set `STUDIO_ADMIN_EMAILS` to a test inbox you control and
-   configure `SMTP_URL` and `SMTP_FROM` with a verified test sender. On Free,
-   use STARTTLS on port 2525 if supported by your provider. Use the
-   `CLOUDINARY_*` credentials for an isolated test product environment.
-   Keep any production environment groups unlinked from QA.
-
-4. Set the QA Static Site’s variables and SPA rewrite:
-
-   ```dotenv
-   VITE_API_BASE_URL=https://shree-capture-api-qa.onrender.com/api
-   VITE_STUDIO_URL=https://shree-capture-api-qa.onrender.com
-   VITE_PORTFOLIO_EDITOR_URL=https://shree-capture-api-qa.onrender.com/portfolio/
-   ```
-
-5. Deploy the QA API first and wait for `/healthz` to return 200. Check the
-   QA API’s `/studio/login` and direct `/dashboard` route. Deploy the QA
-   Static Site next. Run the acceptance checks below in Chrome with
-   third-party cookies blocked. Open the received reset and invitation
-   messages, verify the visible image after replacement and refresh, and
-   submit one labelled test enquiry from the QA public URL. Verify the
-   enquiry appears in QA Studio. Test wake-up after the QA API has idled,
-   as well as recovery after a QA restart.
-6. For production, deploy the pinned API revision and bundled frontends
-   first. After health and read-only route checks, rebuild the production
-   public site with its production values. Deploy the legacy handoff last.
-   Leave QA integrations isolated and production records out of release tests.
-
-[Render deploy controls](https://render.com/docs/deploys) ·
-[Render Static Site settings](https://render.com/docs/static-sites)
-
-## Acceptance checks
-
-On a staging instance with a disposable database, verify:
-
-1. Direct entry and refresh on Studio and editor routes, including old link
-   handoffs with query and fragment intact.
-2. Studio login, authenticated session and records, with third-party cookies
-   blocked. Check the cookie attributes without copying its value.
-3. The Studio link opens the portfolio editor without a second login, editor
-   and workspace roles are enforced, and logout revokes both views.
-4. Session event streams deliver revocation events, while multipart replacement
-   operates against disposable storage.
-5. Signup, existing account sign-in, switch account, password recovery and
-   invitation links return to their intended views. Public browsing, photos and
-   enquiries stay on the existing public host.
-6. Requests with an unapproved Origin still fail and unknown API paths return
-   API errors rather than SPA HTML.
+1. First finish isolated Render staging with all three equivalent services.
+   Use synthetic DB, test mailbox, isolated Cloudinary and private disposable
+   document/backup directories. Replace all origins/rewrite destinations together.
+   Keep production environment groups unlinked. No production customer data.
+2. Capture the exact three production revisions, current environment names/values
+   privately, route/header rules, runtime, disk mount and service IDs. Preserve
+   original secrets. Verify a recoverable coordinated DB/document backup through
+   the existing consistency procedure. Do not initiate backups during active writers.
+3. Obtain explicit production approval. Pause auto-deploy on affected production
+   services before publishing any linked branch, with that approval. Do not change
+   production variables, push or call deploy hooks ahead of approval.
+4. Use a coordinated maintenance window. The origin switch invalidates old-host
+   sessions and temporarily makes the old frontend incompatible with the new API.
+   Stage the approved Studio artifact and rewrites, API artifact/config, and public
+   links as a coordinated release. Do not advertise a zero-downtime rolling switch.
+5. Deploy the dedicated API with official Studio origin and independent quotation
+   origin, validated Chromium and the same historical archive. Wait for ready.
+   Apply/deploy the official Studio artifact and ordered rewrites, then public
+   link updates. Keep all other origins, provider credentials and features intact.
+6. Test Owner and team sessions in a fresh third-party-cookie-blocking browser,
+   reset/setup/invites, logout/revocation, role denials, private SSE, uploads,
+   quote/package sharing, byte-identical archived PDFs, backups, System Health,
+   manual provider verification and Activity Log. Follow the staging matrix below.
+7. Confirm desktop/mobile, light/dark, install/update PWA, legacy bookmark/token
+   redirects, SEO status/metadata and no frontend dependency on API-hosted assets.
+   Reopen access only after checks pass. Re-enable auto-deploy deliberately and
+   record exact frontend/editor/API revisions.
 
 ## Rollback
 
-1. Record the current revisions and environment values for all three services
-   before rollout. Keep a tested same-origin bundle and matching backend
-   revision available.
-2. If the staged rollout fails, leave the public site and legacy handoff on
-   their original revisions. Inspect `/healthz` and API responses using
-   `X-Request-ID` to locate the matching log entry.
-3. After a live rollout, revert the API service to the last working same-origin
-   deploy artifact and verify the matching frontend revisions in its manifest.
-   Restore link variables and SPA rules if the canonical URL changed, and
-   rebuild the Static Sites together. A release on the retired cross-site
-   pair leaves Studio sign-in broken under third-party cookie restrictions.
-4. In Render, open **Deploys**, choose the prior successful deploy and use
-   **Rollback** while its build artifact is retained. Restore the dashboard’s
-   saved configuration for subsequent builds and leave auto-deploy off until
-   the cause is understood. If the first same-origin release must be reverted
-   and there is no known-good same-origin build, restore the previous public
-   and API artifacts and expect the legacy Studio login limitation to resume.
-   Repeat the smoke tests against the restored services. Keep the database
-   and migrations intact.
+Keep the previously verified built artifacts and private configuration snapshots.
+If release checks fail, close access using the existing operational maintenance
+procedure. Restore the prior API artifact, its original frontend-hosting build
+configuration and origins, then the prior Studio/public artifacts and route/header
+rules as a coordinated rollback. Rebuilding an old combined backend against newer
+frontend branch tips is unsafe; use the saved artifact or pin the original tuple.
+Do not restore or overwrite databases, PDFs, keys or backup archives for a hosting
+rollback. Verify old login, role checks and historical downloads before reopening.
+Users may need to sign in/reinstall on the restored canonical host. Do not delete
+original service-worker data or drafts as a rollback shortcut.
 
-[Render rollback behavior](https://render.com/docs/rollbacks)
+## Staging acceptance matrix
 
-[Render Static Site rewrites](https://render.com/docs/redirects-rewrites) ·
-[Render health checks](https://render.com/docs/health-checks)
+Test Chrome with third-party cookies blocked and a restrictive WebKit/Safari browser.
+Browser address must stay on the official staging Studio origin through all Studio
+operations and its private editor; quotation clients intentionally use API portal.
 
-## Maintenance release gate
+- Login/set-password/reset/invite links use official Studio, survive fragment
+  forwarding and enforce expiry/single use. Owner and least-privilege team accounts.
+- Login sets a Secure, HttpOnly host-only Studio cookie. Session refresh works
+  without a backend-host cookie. Logout/revocation/expiry deny subsequent HTTP and
+  SSE reads. No tokens in localStorage. Wrong Origin/content type and unauthorized
+  roles still fail. Anonymous website reads/enquiries retain exact-origin policy.
+- Edge passes POST/PATCH/DELETE and multipart bytes once, query parameters and
+  Cookie/Set-Cookie, errors and redirects intact. No caching of authenticated API
+  responses, PDFs, archives or errors; switching accounts cannot reveal prior data.
+- SSE delivers heartbeats and expiry promptly, reconnects without duplicate streams,
+  and closes upstream when clients disconnect. Test longer than edge idle limits.
+- Binary archived PDFs and encrypted backups match source SHA-256, Content-Type,
+  disposition and permission rules. Large uploads/downloads meet existing limits.
+- Every Studio module, provider verification and backup action works. Only explicit
+  Owner provider checks contact sandbox providers. Delete disposable backups only.
+- `/quotation` works on backend; use real synthetic grant and issued PDF, test
+  negotiation/acceptance and missing/revoked credentials. Restart service and
+  confirm original PDF byte equality and persistent archive availability.
+- PWA install/update and mobile/desktop themes work. Public canonical metadata,
+  robots, sitemap and true 404 behavior are unchanged; private routes stay noindex.
 
-Use the [operations runbook](OPERATIONS.md) to confirm the off-host backup and
-restore procedure, rotate known exposed credentials, and review health and
-logs. Preserve the approved same-origin deployment and the `/healthz` check.
-Use an isolated Linux instance with the production-equivalent disk mount
-before approving backend document issuance. The owner approves issuance and
-production deployment separately. Production rollback should restore the
-approved application revision and continue using the existing data and archive.
-If data recovery is required, verify the coordinated backup in isolation
-before an approved cutover.
+Do not approve production if Render rewrite contract, Linux Chromium sandbox,
+persistent storage permissions or any critical business test is unverified.

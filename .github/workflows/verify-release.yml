@@ -20,7 +20,7 @@ jobs:
           cache: npm
       - run: npm ci --include=dev
       - run: npm run lint && npm run typecheck
-      - run: sh -n scripts/build-hosted-frontends.sh && npm run build
+      - run: npm run build
       - name: Start an isolated MongoDB replica set
         run: |
           docker run -d --name studio-test-mongo -p 127.0.0.1:37943:27017 mongo:7 --replSet ci

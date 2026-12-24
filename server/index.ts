@@ -6,13 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { writeSync } from 'node:fs';
-import { access } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
-import express from 'express';
+import { isAbsolute } from 'node:path';
 import { MongoClient } from 'mongodb';
 import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
-import { mountHostedFrontends } from './hostedFrontends.js';
 import { errorDetails, serviceLog, serviceLogLine } from './serviceLog.js';
 import { cloudinaryStorage } from './services/cloudinary.js';
 import { isValidEmail, normalizeEmail } from './password.js';
@@ -97,6 +94,9 @@ function configuredOrigin(name: string) {
 
 const origin = configuredOrigin('SITE_ORIGIN');
 const studioOrigin = configuredOrigin('STUDIO_ORIGIN');
+const quotationOrigin = env.QUOTATION_ORIGIN?.trim()
+  ? configuredOrigin('QUOTATION_ORIGIN')
+  : undefined;
 if (env.STUDIO_APP_URL && configuredOrigin('STUDIO_APP_URL') !== studioOrigin)
   throw new ConfigurationError('STUDIO_APP_URL must match STUDIO_ORIGIN.');
 const initialAdminEmail = production ? env.INITIAL_ADMIN_EMAIL : undefined;
@@ -214,19 +214,6 @@ if (!storage) serviceLog('info', 'photos.storage.unconfigured', {});
 if (!localMailbox && (!smtp || !emailFrom))
   serviceLog('info', 'email.unconfigured', {});
 
-const hostedFrontendRoot = env.HOSTED_FRONTENDS_DIR?.trim();
-const hostedFrontends = hostedFrontendRoot
-  ? {
-      studio: resolve(hostedFrontendRoot, 'studio'),
-      portfolio: resolve(hostedFrontendRoot, 'portfolio'),
-    }
-  : undefined;
-
-if (hostedFrontends && sameSite !== 'lax') {
-  throw new ConfigurationError(
-    'Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.',
-  );
-}
 const client = createMongoClient();
 function createMongoClient() {
   try {
@@ -246,7 +233,6 @@ function createMongoClient() {
 const startup = new AbortController();
 const started = performance.now();
 let app: Awaited<ReturnType<typeof createApp>> | undefined;
-let warmingFrontend: ReturnType<typeof express> | undefined;
 let phase = 'http.bind';
 const server = createServer(
   {
@@ -262,17 +248,6 @@ const server = createServer(
       return;
     }
     const live = req.url?.split('?')[0] === '/livez' && !startup.signal.aborted;
-    if (
-      warmingFrontend &&
-      !startup.signal.aborted &&
-      (req.method === 'GET' || req.method === 'HEAD') &&
-      !/^\/(?:api|healthz|readyz|livez|quotation)(?:[/?]|$)/i.test(
-        req.url ?? '',
-      )
-    ) {
-      warmingFrontend(req, res);
-      return;
-    }
     sendStatus(res, live);
   },
 );
@@ -319,26 +294,6 @@ server.on('error', (error) => {
 
 async function initialize() {
   try {
-    phase = 'assets.check';
-    if (hostedFrontends) {
-      await Promise.all(
-        Object.values(hostedFrontends).map((directory) =>
-          access(resolve(directory, 'index.html')),
-        ),
-      );
-    }
-
-    if (hostedFrontends && !startup.signal.aborted) {
-      warmingFrontend = express();
-      warmingFrontend.disable('x-powered-by');
-      warmingFrontend.use((_req, res, next) => {
-        res.set('Referrer-Policy', 'no-referrer');
-        next();
-      });
-      mountHostedFrontends(warmingFrontend, hostedFrontends);
-      warmingFrontend.use((_req, res) => sendStatus(res, false));
-    }
-
     phase = 'mongo.connect';
     const connecting = performance.now();
     for (let attempt = 1; ; attempt++) {
@@ -367,12 +322,23 @@ async function initialize() {
     }
 
     phase = 'quotation.check';
+    if (
+      production &&
+      env.QUOTATION_REQUIRED === '1' &&
+      (!env.QUOTATION_STORAGE_DIR?.trim() || !quotationOrigin)
+    )
+      throw new ConfigurationError(
+        'Required quotation service needs QUOTATION_ORIGIN and persistent QUOTATION_STORAGE_DIR.',
+      );
+    if (production && env.QUOTATION_STORAGE_DIR?.trim() && !quotationOrigin)
+      throw new ConfigurationError(
+        'Set QUOTATION_ORIGIN before enabling production document storage.',
+      );
     const quotationRuntime = await prepareQuotationRuntime({
-      origin: production ? studioOrigin : 'http://localhost:' + port,
+      origin: quotationOrigin ?? 'http://localhost:' + port,
       production,
       storageDirectory: env.QUOTATION_STORAGE_DIR?.trim() || undefined,
       browserOverride: env.QUOTATION_CHROME?.trim() || undefined,
-      publicDirectories: hostedFrontends && Object.values(hostedFrontends),
     });
     serviceLog('info', 'quotation.readiness', {
       status: quotationRuntime ? 'ready' : 'disabled',
@@ -413,7 +379,6 @@ async function initialize() {
       },
       storage,
       trustProxy,
-      hostedFrontends,
       quotationRuntime,
       verifySmtp:
         !localMailbox &&

@@ -4,7 +4,7 @@ import { createServer, type RequestListener } from 'node:http';
 import { once } from 'node:events';
 import { MongoClient } from 'mongodb';
 import assert from 'node:assert/strict';
-import { createApp } from '../server/app.js';
+import { createApp } from './frontendFixture.js';
 import { studioCollections } from '../server/database.js';
 import { hashPassword } from '../server/password.js';
 import { blankWorkspace } from '../server/workspaceCommands.js';

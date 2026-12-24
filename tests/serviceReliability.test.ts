@@ -129,7 +129,7 @@ test(
       assert.ok(starting.headers.get('x-request-id'));
       assert.equal(
         (await get('/studio/login', { Accept: 'text/html' })).status,
-        200,
+        503,
       );
     }
     forward = true;
@@ -206,5 +206,49 @@ test(
         gracefulShutdownMs: Math.round(performance.now() - stopping),
       }),
     );
+  },
+);
+
+test(
+  'required production quotation configuration fails readiness instead of silently disabling the portal',
+  { skip: !mongo, timeout: 20_000 },
+  async (t) => {
+    const reserve = createServer();
+    const port = await bind(reserve);
+    await new Promise<void>((done) => reserve.close(() => done()));
+    const databaseName = 'crew_test_' + randomUUID().replaceAll('-', '');
+    const client = new MongoClient(mongo!);
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', 'server/index.ts'],
+      {
+        env: {
+          PATH: process.env.PATH,
+          NODE_ENV: 'production',
+          HOST: host,
+          PORT: String(port),
+          SITE_ORIGIN: 'https://public.example.test',
+          STUDIO_ORIGIN: 'https://studio.example.test',
+          MONGODB_URI: mongo!,
+          MONGODB_DB: databaseName,
+          QUOTATION_REQUIRED: '1',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let logs = '';
+    child.stdout.on('data', (chunk) => (logs += String(chunk)));
+    child.stderr.on('data', (chunk) => (logs += String(chunk)));
+    const exited = once(child, 'exit');
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null)
+        child.kill('SIGKILL');
+      await exited;
+      await client.db(databaseName).dropDatabase();
+      await client.close();
+    });
+    assert.equal((await exited)[0], 1);
+    assert.match(logs, /quotation.check/);
+    assert.doesNotMatch(logs, /"event":"service.ready"/);
   },
 );

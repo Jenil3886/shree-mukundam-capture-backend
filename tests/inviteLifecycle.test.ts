@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { MongoClient } from 'mongodb';
-import { createApp } from '../server/app.js';
+import { createApp } from './frontendFixture.js';
 import {
   migrateInvitationBindings,
   studioCollections,
@@ -294,19 +294,17 @@ test(
       403,
     );
     const photographer = 'photo@example.test';
-    await db
-      .collection<{ _id: string }>('workspaceData')
-      .updateOne(
-        { _id: 'studio' },
-        {
-          $set: {
-            'data.settings.team': [
-              { id: 'photo', name: 'Photo', role: 'Photographer' },
-            ],
-          },
+    await db.collection<{ _id: string }>('workspaceData').updateOne(
+      { _id: 'studio' },
+      {
+        $set: {
+          'data.settings.team': [
+            { id: 'photo', name: 'Photo', role: 'Photographer' },
+          ],
         },
-        { upsert: true },
-      );
+      },
+      { upsert: true },
+    );
     await c.teamMembers.insertOne({
       _id: 'photo',
       name: 'Photo',
@@ -325,19 +323,17 @@ test(
     assert.equal((await accept(token(photographer))).status, 201);
     assert.equal(await c.teamMembers.countDocuments(), 1);
     const linked = await login(photographer);
-    await db
-      .collection('workAssignments')
-      .insertMany(
-        ['photo', 'other'].map((memberId) => ({
-          memberId,
-          project: memberId,
-          role: 'Photographer',
-          intervals: [],
-          status: 'Confirmed',
-          notes: 'private',
-          cost: 100,
-        })),
-      );
+    await db.collection('workAssignments').insertMany(
+      ['photo', 'other'].map((memberId) => ({
+        memberId,
+        project: memberId,
+        role: 'Photographer',
+        intervals: [],
+        status: 'Confirmed',
+        notes: 'private',
+        cost: 100,
+      })),
+    );
     assert.deepEqual(
       await (await call('my-shoots', {}, linked, 'GET')).json(),
       [
