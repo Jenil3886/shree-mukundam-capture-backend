@@ -266,3 +266,15 @@ On a staging instance with a disposable database, verify:
 
 [Render Static Site rewrites](https://render.com/docs/redirects-rewrites) ·
 [Render health checks](https://render.com/docs/health-checks)
+
+## Maintenance release gate
+
+Use the [operations runbook](OPERATIONS.md) to confirm the off-host backup and
+restore procedure, rotate known exposed credentials, and review health and
+logs. Preserve the approved same-origin deployment and the `/healthz` check.
+Use an isolated Linux instance with the production-equivalent disk mount
+before approving backend document issuance. The owner approves issuance and
+production deployment separately. Production rollback should restore the
+approved application revision and continue using the existing data and archive.
+If data recovery is required, verify the coordinated backup in isolation
+before an approved cutover.

@@ -9,3 +9,8 @@ coverage/
 
 /.local/development-mongo/
 /.local/development-access-mail/
+
+# Operator recovery artifacts.
+*.shreebackup
+*.shreebackup.partial
+*.shreebackup.json

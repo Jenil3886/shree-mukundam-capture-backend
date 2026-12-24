@@ -1,34 +1,71 @@
+import { backupConfig } from './backupManagement.js';
 import { prepareQuotationRuntime } from './quotationArtifacts.js';
 import { environmentMode, isLoopbackMongoUri } from './environment.js';
 import { studioEmail } from './invitation.js';
 import { randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { writeSync } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import express from 'express';
 import { MongoClient } from 'mongodb';
 import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
 import { mountHostedFrontends } from './hostedFrontends.js';
-import { errorDetails, serviceLog } from './serviceLog.js';
+import { errorDetails, serviceLog, serviceLogLine } from './serviceLog.js';
 import { cloudinaryStorage } from './services/cloudinary.js';
 import { isValidEmail, normalizeEmail } from './password.js';
 import { localAccessMailbox } from './localAccessMailbox.js';
 
-// Let fatal exceptions terminate the process without swallowing the failure.
-process.on('uncaughtExceptionMonitor', (error, origin) => {
-  serviceLog('error', 'process.fatal', { origin, ...errorDetails(error) });
+class ConfigurationError extends Error {}
+
+// An unhandled failure must terminate the process. Emit only the safe event
+// instead of Node's default exception text, cause and stack.
+process.on('uncaughtException', (error, origin) => {
+  try {
+    writeSync(
+      2,
+      serviceLogLine('error', 'process.fatal', {
+        origin,
+        ...errorDetails(error),
+        ...(error instanceof ConfigurationError && { hint: error.message }),
+      }) + '\n',
+    );
+  } finally {
+    process.exit(1);
+  }
 });
 
 const env = process.env;
-const mode = environmentMode();
+const warning = Number(env.SHREE_STORAGE_WARNING_PERCENT ?? 80);
+const critical = Number(env.SHREE_STORAGE_CRITICAL_PERCENT ?? 95);
+if (!(warning > 0 && warning < critical && critical <= 100))
+  throw new ConfigurationError(
+    'Storage thresholds must satisfy 0 < warning < critical <= 100.',
+  );
+const backupStatusFile = env.SHREE_BACKUP_STATUS_FILE?.trim();
+if (backupStatusFile && !isAbsolute(backupStatusFile))
+  throw new ConfigurationError(
+    'SHREE_BACKUP_STATUS_FILE must be an absolute private file path.',
+  );
+const mode = (() => {
+  try {
+    return environmentMode();
+  } catch {
+    throw new ConfigurationError(
+      'Set NODE_ENV to development, production, or test in the backend environment.',
+    );
+  }
+})();
 const production = mode === 'production';
 
 function required(name: string) {
   const value = env[name]?.trim();
   if (!value)
-    throw new Error(`${name} is required. Set it in the backend environment.`);
+    throw new ConfigurationError(
+      `${name} is required. Set it in the backend environment.`,
+    );
   return value;
 }
 
@@ -38,7 +75,7 @@ function configuredOrigin(name: string) {
   try {
     url = new URL(value);
   } catch {
-    throw new Error(`${name} must be a valid HTTP(S) origin.`);
+    throw new ConfigurationError(`${name} must be a valid HTTP(S) origin.`);
   }
   if (
     !['http:', 'https:'].includes(url.protocol) ||
@@ -48,10 +85,12 @@ function configuredOrigin(name: string) {
     url.search ||
     url.hash
   ) {
-    throw new Error(`${name} must contain only an HTTP(S) origin.`);
+    throw new ConfigurationError(
+      `${name} must contain only an HTTP(S) origin.`,
+    );
   }
   if (production && url.protocol !== 'https:') {
-    throw new Error(`${name} must use HTTPS in production.`);
+    throw new ConfigurationError(`${name} must use HTTPS in production.`);
   }
   return url.origin;
 }
@@ -59,63 +98,83 @@ function configuredOrigin(name: string) {
 const origin = configuredOrigin('SITE_ORIGIN');
 const studioOrigin = configuredOrigin('STUDIO_ORIGIN');
 if (env.STUDIO_APP_URL && configuredOrigin('STUDIO_APP_URL') !== studioOrigin)
-  throw new Error('STUDIO_APP_URL must match STUDIO_ORIGIN.');
+  throw new ConfigurationError('STUDIO_APP_URL must match STUDIO_ORIGIN.');
 const initialAdminEmail = production ? env.INITIAL_ADMIN_EMAIL : undefined;
 if (initialAdminEmail && !env.STUDIO_APP_URL)
-  throw new Error('Set STUDIO_APP_URL before owner initialization.');
+  throw new ConfigurationError(
+    'Set STUDIO_APP_URL before owner initialization.',
+  );
 const mongoUri = required('MONGODB_URI');
 const databaseName = required('MONGODB_DB');
 if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
-  throw new Error('MONGODB_URI must use mongodb:// or mongodb+srv://.');
+  throw new ConfigurationError(
+    'MONGODB_URI must use mongodb:// or mongodb+srv://.',
+  );
 }
 if (!production && !isLoopbackMongoUri(mongoUri))
-  throw new Error(
+  throw new ConfigurationError(
     'Development and test MONGODB_URI must target a single loopback MongoDB instance.',
   );
 const port = Number(env.PORT ?? 3001);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  throw new Error('PORT must be an integer from 1 to 65535.');
+  throw new ConfigurationError('PORT must be an integer from 1 to 65535.');
 }
 const host = env.HOST?.trim() || (production ? '0.0.0.0' : '127.0.0.1');
 const trustProxy = Number(env.TRUST_PROXY_HOPS ?? (production ? 1 : 0));
 if (!Number.isSafeInteger(trustProxy) || trustProxy < 0) {
-  throw new Error('TRUST_PROXY_HOPS must be a non-negative integer.');
+  throw new ConfigurationError(
+    'TRUST_PROXY_HOPS must be a non-negative integer.',
+  );
 }
 const sameSiteValue = env.SESSION_COOKIE_SAME_SITE?.toLowerCase() || 'lax';
 if (sameSiteValue !== 'lax' && sameSiteValue !== 'none') {
-  throw new Error('SESSION_COOKIE_SAME_SITE must be lax or none.');
+  throw new ConfigurationError('SESSION_COOKIE_SAME_SITE must be lax or none.');
 }
 const sameSite = sameSiteValue as 'lax' | 'none';
 if (sameSite === 'none' && !production) {
-  throw new Error('SESSION_COOKIE_SAME_SITE=none requires production HTTPS.');
+  throw new ConfigurationError(
+    'SESSION_COOKIE_SAME_SITE=none requires production HTTPS.',
+  );
 }
 
 let smtpUrl: URL | undefined;
 try {
   smtpUrl = env.SMTP_URL ? new URL(env.SMTP_URL) : undefined;
 } catch {
-  throw new Error('SMTP_URL must be a valid smtp:// or smtps:// URL.');
+  throw new ConfigurationError(
+    'SMTP_URL must be a valid smtp:// or smtps:// URL.',
+  );
 }
 if (smtpUrl && !['smtp:', 'smtps:'].includes(smtpUrl.protocol)) {
-  throw new Error('SMTP_URL must use smtp:// or smtps://.');
+  throw new ConfigurationError('SMTP_URL must use smtp:// or smtps://.');
 }
-const smtp = smtpUrl
-  ? nodemailer.createTransport({
+function smtpCredential(value: string) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new ConfigurationError(
+      'SMTP_URL contains an invalid percent-encoded credential.',
+    );
+  }
+}
+const smtpOptions = smtpUrl
+  ? {
       host: smtpUrl.hostname,
       port: Number(smtpUrl.port || (smtpUrl.protocol === 'smtps:' ? 465 : 587)),
       secure: smtpUrl.protocol === 'smtps:',
       requireTLS: production && smtpUrl.protocol === 'smtp:',
       auth: smtpUrl.username
         ? {
-            user: decodeURIComponent(smtpUrl.username),
-            pass: decodeURIComponent(smtpUrl.password),
+            user: smtpCredential(smtpUrl.username),
+            pass: smtpCredential(smtpUrl.password),
           }
         : undefined,
       connectionTimeout: 10000,
       greetingTimeout: 10000,
       socketTimeout: 20000,
-    })
+    }
   : undefined;
+const smtp = smtpOptions ? nodemailer.createTransport(smtpOptions) : undefined;
 const emailFrom = env.SMTP_FROM?.trim();
 const adminEmails = new Set(
   (env.STUDIO_ADMIN_EMAILS ?? '')
@@ -124,7 +183,9 @@ const adminEmails = new Set(
     .filter(Boolean),
 );
 if ([...adminEmails].some((email) => !isValidEmail(email))) {
-  throw new Error('STUDIO_ADMIN_EMAILS must contain valid email addresses.');
+  throw new ConfigurationError(
+    'STUDIO_ADMIN_EMAILS must contain valid email addresses.',
+  );
 }
 const storage =
   env.CLOUDINARY_CLOUD_NAME &&
@@ -143,15 +204,15 @@ if (
   (production ||
     !['localhost', '127.0.0.1'].includes(new URL(studioOrigin).hostname))
 )
-  throw new Error(
+  throw new ConfigurationError(
     'Local access mail requires development or test mode and a loopback Studio origin.',
   );
 const localMailbox = mailboxDirectory
   ? localAccessMailbox(mailboxDirectory)
   : undefined;
-if (!storage) console.warn('Portfolio photo uploads require Cloudinary.');
+if (!storage) serviceLog('info', 'photos.storage.unconfigured', {});
 if (!localMailbox && (!smtp || !emailFrom))
-  console.warn('Studio setup and password recovery require SMTP.');
+  serviceLog('info', 'email.unconfigured', {});
 
 const hostedFrontendRoot = env.HOSTED_FRONTENDS_DIR?.trim();
 const hostedFrontends = hostedFrontendRoot
@@ -162,15 +223,26 @@ const hostedFrontends = hostedFrontendRoot
   : undefined;
 
 if (hostedFrontends && sameSite !== 'lax') {
-  throw new Error('Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.');
+  throw new ConfigurationError(
+    'Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.',
+  );
 }
-const client = new MongoClient(mongoUri, {
-  serverSelectionTimeoutMS: 5_000,
-  connectTimeoutMS: 5_000,
-  maxPoolSize: 20,
-  maxConnecting: 2,
-  waitQueueTimeoutMS: 3_000,
-});
+const client = createMongoClient();
+function createMongoClient() {
+  try {
+    return new MongoClient(mongoUri, {
+      serverSelectionTimeoutMS: 5_000,
+      connectTimeoutMS: 5_000,
+      maxPoolSize: 20,
+      maxConnecting: 2,
+      waitQueueTimeoutMS: 3_000,
+    });
+  } catch {
+    throw new ConfigurationError(
+      'MONGODB_URI is invalid or contains unsupported options.',
+    );
+  }
+}
 const startup = new AbortController();
 const started = performance.now();
 let app: Awaited<ReturnType<typeof createApp>> | undefined;
@@ -343,6 +415,25 @@ async function initialize() {
       trustProxy,
       hostedFrontends,
       quotationRuntime,
+      verifySmtp:
+        !localMailbox &&
+        emailFrom &&
+        smtpOptions?.auth?.user &&
+        smtpOptions.auth.pass
+          ? () =>
+              nodemailer
+                .createTransport({
+                  ...smtpOptions,
+                  forceAuth: true,
+                  requireTLS: !smtpOptions.secure,
+                  socketTimeout: 10000,
+                })
+                .verify()
+          : undefined,
+      storageThresholds: { warning, critical },
+      backupStatusFile,
+      backupOptions: backupConfig(env),
+      frontendErrorReporting: env.SHREE_FRONTEND_ERROR_REPORTING === '1',
     });
     if (startup.signal.aborted) {
       app.emit('shutdown');

@@ -10,6 +10,7 @@ import {
 } from './photoContract.js';
 import { initialPhotos } from './seedData.js';
 import { publicPhoto, type StudioCollections } from './database.js';
+import { errorDetails, serviceLog } from './serviceLog.js';
 import type { PhotoStorage } from './services/cloudinary.js';
 
 const placementIds = new Set(initialPhotos.map((photo) => photo.id));
@@ -50,16 +51,20 @@ export function photoRoutes(
   photos: StudioCollections['photos'],
   requireOwner: RequestHandler,
   storage?: PhotoStorage,
+  observe?: (ok: boolean) => void,
 ) {
   const router = Router();
 
-  async function removeIfUnused(publicId: string) {
+  async function removeIfUnused(publicId: string, requestId?: string) {
     if (!storage) return;
     try {
       if (!(await photos.findOne({ publicId }, { projection: { _id: 1 } })))
         await storage.remove(publicId);
-    } catch {
-      console.error('Cloudinary cleanup needs retry for asset', publicId);
+    } catch (error) {
+      serviceLog('warn', 'photos.cleanup.failure', {
+        requestId,
+        ...errorDetails(error),
+      });
     }
   }
 
@@ -149,9 +154,14 @@ export function photoRoutes(
     let asset;
     try {
       asset = await storage.upload(bytes, publicId);
-    } catch {
+      observe?.(true);
+    } catch (error) {
+      observe?.(false);
       // A timed-out upload may still complete. Keep its unique ID for reconciliation.
-      console.error('Cloudinary upload failed for asset', publicId);
+      serviceLog('warn', 'photos.upload.failure', {
+        requestId: res.locals.requestId,
+        ...errorDetails(error),
+      });
       res.status(502).json({
         message:
           'The photo could not be uploaded. Your current photo is unchanged.',
@@ -172,7 +182,7 @@ export function photoRoutes(
       );
     } catch (error) {
       if (error instanceof MongoServerError && error.code === 121) {
-        await removeIfUnused(publicId);
+        await removeIfUnused(publicId, res.locals.requestId);
         res.status(503).json({
           message:
             'The photo update was rejected. Your current photo is unchanged.',
@@ -183,10 +193,10 @@ export function photoRoutes(
       // A database timeout may have followed a successful write. Never delete an asset with an uncertain outcome.
       saved = await photos.findOne({ _id: id, publicId }).catch(() => null);
       if (!saved) {
-        console.error(
-          'Photo update could not be confirmed for asset',
-          publicId,
-        );
+        serviceLog('warn', 'photos.save.unconfirmed', {
+          requestId: res.locals.requestId,
+          ...errorDetails(error),
+        });
         res.status(503).json({
           message:
             'The save could not be confirmed. Reload the page before trying again.',
@@ -195,13 +205,14 @@ export function photoRoutes(
       }
     }
     if (!saved) {
-      await removeIfUnused(publicId);
+      await removeIfUnused(publicId, res.locals.requestId);
       res.status(409).json(conflict);
       return;
     }
 
     res.json(publicPhoto(saved));
-    if (previous.publicId) void removeIfUnused(previous.publicId);
+    if (previous.publicId)
+      void removeIfUnused(previous.publicId, res.locals.requestId);
   };
 
   router.put('/:id', requireOwner, reserveUpload, (req, res, next) => {

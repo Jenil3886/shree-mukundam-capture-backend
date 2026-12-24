@@ -4,6 +4,7 @@ import type { MongoClient } from 'mongodb';
 import type { StudioCollections, WorkspaceInvitation } from './database.js';
 import { normalizeEmail, isValidEmail } from './password.js';
 import type { WorkspaceAccessOptions } from './workspaceAccess.js';
+import { errorDetails, serviceLog } from './serviceLog.js';
 import { WorkspaceError } from './workspaceCommands.js';
 
 export function studioEmail(subject: string, text: string) {
@@ -49,7 +50,9 @@ export async function securityNotice(
       action +
         '. If you did not expect this change, contact the Studio Owner immediately. Never share your password or setup link.',
     )
-    .catch(() => console.warn('Studio security notification failed'));
+    .catch((error: unknown) =>
+      serviceLog('warn', 'email.security-notice.failure', errorDetails(error)),
+    );
 }
 
 type Options = WorkspaceAccessOptions & { studioOrigin?: string };

@@ -10,7 +10,7 @@ RUN npm ci --include=dev
 COPY tsconfig.json ./
 COPY server/ server/
 COPY assets/documents/ assets/documents/
-COPY scripts/copy-document-assets.mjs scripts/
+COPY scripts/copy-document-assets.mjs scripts/backup.mjs scripts/
 RUN npm run build && npm prune --omit=dev
 USER node
 CMD ["npm", "start"]

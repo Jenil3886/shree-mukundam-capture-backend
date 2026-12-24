@@ -775,6 +775,7 @@ export function workspaceAuth(
     router,
     portfolio,
     requireOwner,
+    requireSession,
     requireWorkspace,
     closeSessionStreams,
   };

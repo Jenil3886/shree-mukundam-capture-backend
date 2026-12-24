@@ -17,7 +17,7 @@ npm run dev
 
 This runs only Express on port 3001. Run `npm run dev` separately in each
 frontend repository. Both frontends call `http://localhost:3001/api`
-directly. `/livez` checks the HTTP process and `/readyz` checks MongoDB.
+directly. `/livez` checks the HTTP process and `/readyz` and `/healthz` check application readiness and MongoDB.
 Use Ctrl+C in the API terminal to stop Express independently.
 
 For first-owner setup on an empty local database, set `STUDIO_ADMIN_EMAILS`
@@ -30,7 +30,9 @@ Treat the captured links as credentials and keep the directory out of Git.
 Cloudinary settings remain optional for uploads.
 
 See the [authentication and API architecture](AUTHENTICATION-ARCHITECTURE.md)
-and [first-party hosted deployment guide](RENDER-SAME-ORIGIN.md).
+and [first-party hosted deployment guide](RENDER-SAME-ORIGIN.md). The
+[operations runbook](OPERATIONS.md) covers backups, recovery, monitoring,
+credential rotation, and release checks.
 
 ## Environment modes
 

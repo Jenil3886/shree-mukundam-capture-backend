@@ -40,6 +40,7 @@ export interface QuotationVerifier {
 }
 export interface QuotationRuntime {
   origin: string;
+  storageDirectory?: string;
   storage: PrivateQuotationStorage;
   renderer: QuotationRenderer;
   verifier?: QuotationVerifier;
@@ -331,6 +332,7 @@ export async function prepareQuotationRuntime({
     origin,
     logoPath: documentAssets.logo,
     fonts: documentAssets,
+    storageDirectory: resolvedDirectory,
     storage: privateLocalStorage(resolvedDirectory),
     renderer,
   };

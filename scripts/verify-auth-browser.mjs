@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 
 const requireBackend = createRequire(resolve(process.cwd(), 'package.json'));
@@ -348,6 +349,8 @@ try {
     title,
     nextPassword,
   ) {
+    const deadline = Date.now() + 5_000;
+    while (!mail.has(recipient) && Date.now() < deadline) await delay(25);
     const token = mail.get(recipient)?.match(/#token=([A-Za-z0-9_-]{43})/)?.[1];
     assert.ok(
       token,
@@ -396,13 +399,24 @@ try {
   const managerContext = await browser.newContext({ ignoreHTTPSErrors: true });
   const manager = await managerContext.newPage();
   manager.setDefaultTimeout(15_000);
+  const managerPassword = 'Fixture-manager-password-123!';
   await setPasswordThroughLink(
     manager,
     managerEmail,
     '/studio/invitations/accept',
-    'Accept invitation',
-    'Fixture-manager-password-123!',
+    'Activate Account',
+    managerPassword,
   );
+  await manager
+    .getByText('Account activated. Sign in with your new password.')
+    .waitFor();
+  assert.equal(
+    (await manager.request.get(host + '/api/workspace/session')).status(),
+    401,
+  );
+  await manager.getByLabel(/Studio email address/i).fill(managerEmail);
+  await manager.getByLabel('Password', { exact: true }).fill(managerPassword);
+  await manager.getByRole('button', { name: 'Sign in', exact: true }).click();
   await manager.getByRole('heading', { name: 'Studio overview' }).waitFor();
   const managerSession = await manager.request.get(
     host + '/api/workspace/session',

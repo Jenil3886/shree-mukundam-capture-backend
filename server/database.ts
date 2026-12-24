@@ -131,6 +131,14 @@ export function studioCollections(db: Db) {
       db.collection<import('./documentNumbers.js').IssuedNumber>(
         'documentNumbers',
       ),
+    backupPolicy: db.collection<{
+      _id: string;
+      minimum: number;
+      days: number;
+      protectLast: boolean;
+      updatedAt: Date;
+      updatedBy: string;
+    }>('backupPolicy'),
     users: db.collection<WorkspaceAccount>('users'),
     workspaceSessions: db.collection<WorkspaceSession>('workspaceSessions'),
     workspaceAccessLinks: db.collection<WorkspaceAccessLink>(

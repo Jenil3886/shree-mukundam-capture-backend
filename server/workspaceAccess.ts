@@ -1,3 +1,4 @@
+import { serviceLog } from './serviceLog.js';
 import { canInvite } from './permissions.js';
 import { securityNotice } from './invitation.js';
 import { createHash, randomBytes } from 'node:crypto';
@@ -347,10 +348,9 @@ export function workspaceAccessRoutes(
         expiresAt,
       });
     }
-    console.info('Studio access email', {
+    serviceLog('info', 'email.access.setup-or-reset-link-stored', {
       requestId,
       purpose,
-      event: 'setup-or-reset-link-stored',
     });
     const action =
       purpose === 'setup'
@@ -366,11 +366,7 @@ export function workspaceAccessRoutes(
         `${action} · Shree Capture`,
         `${action}:\n\n${link.href}\n\nThis link expires after ${linkLifetimeMinutes} minutes and can be used once. If you did not request it, you can ignore this email.`,
       );
-      console.info('Studio access email', {
-        requestId,
-        purpose,
-        event: 'smtp-accepted',
-      });
+      serviceLog('info', 'email.access.smtp-accepted', { requestId, purpose });
       if (account)
         await workspaceAudit.insertOne({
           action: 'auth.reset-request',
@@ -457,10 +453,9 @@ export function workspaceAccessRoutes(
       }
       if (purpose === 'setup') {
         if (!adminEmails?.has(email)) {
-          console.info('Studio access email', {
+          serviceLog('info', 'email.access.setup-address-rejected', {
             requestId,
             purpose,
-            event: 'setup-address-rejected',
           });
           res.status(403).json({
             message: 'This email is not authorised for Studio setup.',
@@ -482,10 +477,9 @@ export function workspaceAccessRoutes(
         3,
       );
       if (!permitted) {
-        console.info('Studio access email', {
+        serviceLog('info', 'email.access.address-rate-limited', {
           requestId,
           purpose,
-          event: 'address-rate-limited',
         });
         if (purpose === 'setup')
           res
@@ -519,10 +513,9 @@ export function workspaceAccessRoutes(
       }
       res.status(202).json(confirmed);
       void delivery.catch(() => {
-        console.error('Studio access email', {
+        serviceLog('error', 'email.access.database-operation-failed', {
           requestId,
           purpose,
-          event: 'database-operation-failed',
         });
       });
     });
@@ -690,10 +683,10 @@ function logSmtpFailure(
     smtp.responseCode <= 599
       ? smtp.responseCode
       : undefined;
-  console.error('Studio access email', {
+  serviceLog('warn', 'email.access.failure', {
     requestId,
     purpose,
-    event,
+    stage: event,
     code,
     status,
   });

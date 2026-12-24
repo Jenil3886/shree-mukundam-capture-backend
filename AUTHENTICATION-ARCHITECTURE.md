@@ -115,5 +115,20 @@ overrides in the Render guide. Use the output directory that contains the
 Studio and portfolio builds as `AUTH_TEST_FRONTENDS`. Generate a disposable
 self-signed `cert.pem` and `key.pem` in `AUTH_TEST_TLS_DIR` for `studio.test`.
 Set `STUDIO_TEST_CHROME` to the Chrome binary and `IAM_TEST_MONGODB_URI` to a disposable loopback replica set, then run `npm run test:auth-browser`.
-This suite uses the local MongoDB replica on 127.0.0.1:27017 and creates and
-removes its own test database. It does not use the application’s `.env`.
+This suite creates and removes its own database on the configured loopback
+replica set. Keep the application’s `.env` outside this test configuration.
+
+## System Health and credential handling
+
+`GET /api/workspace/system-health` uses the existing live Studio session and
+requires the Owner role. It returns operational states, timestamps and
+measured volume usage with `Cache-Control: private, no-store`. The portfolio
+editor, Manager/Admin and Editor permissions do not grant access.
+
+Keep MongoDB, SMTP and Cloudinary credentials in backend or operator secret
+configuration. The frontend receives only public build configuration. Backend
+service logs use request IDs, event names, versions and safe error codes.
+Authentication audit records remain inside the authorized business audit
+store. Use the [credential rotation runbook](OPERATIONS.md#credential-rotation-for-the-owner)
+for exposed credentials and [monitoring](OPERATIONS.md#availability-and-failures)
+for delivery and session incidents.

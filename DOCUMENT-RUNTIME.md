@@ -72,7 +72,7 @@ extra browser processes.
 
 - Retain original artifact bytes and MongoDB metadata. Production reads use the
   existing download permissions and version/checksum validation. Snapshot and
-  restore-test both stores. Keep the prior renderer and deployment available
+  restore-test both stores using the [operations runbook](OPERATIONS.md#backup-and-restore). Keep the prior renderer and deployment available
   until pending artifacts have drained. If historical bytes are missing,
   restore the original artifact through the existing reconciliation procedure.
 - Production quotation issuance still requires separate launch authorization.
@@ -85,6 +85,8 @@ extra browser processes.
 - On isolated Linux staging, verify an English/Gujarati preview, an archived
   download before and after restart, access denial without a valid credential,
   and Chromium launch with the sandbox enabled before approving rollout.
+  Verify non-root execution, mounted disk permissions and capacity, and
+  recovery of the same archived bytes after a service restart.
 
 Official operational references are [Render persistent disks](https://render.com/docs/disks),
 [Render health checks](https://render.com/docs/health-checks), and

@@ -3,6 +3,22 @@ import type { Filter } from 'mongodb';
 import type { StudioCollections, WorkspaceAuditEvent } from './database.js';
 
 const labels = new Map([
+  [
+    'backup.policy',
+    ['Backup protection updated', 'Backup protection update failed'],
+  ],
+  [
+    'backup.delete-override',
+    ['Backup protection overridden', 'Backup protection override failed'],
+  ],
+  ['backup.verify', ['Backup verified', 'Backup verification failed']],
+  ['backup.download-start', ['Backup download started', 'Download blocked']],
+  ['backup.download', ['Backup downloaded', 'Backup download failed']],
+  [
+    'backup.delete-start',
+    ['Backup deletion requested', 'Backup deletion blocked'],
+  ],
+  ['backup.delete', ['Backup deleted', 'Backup deletion failed']],
   ['auth.password-change', ['Password changed', 'Password change failed']],
   [
     'auth.reset-request',

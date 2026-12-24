@@ -726,7 +726,8 @@ export function quotationService(
       if (bytes.length !== artifact.byteCount)
         throw new Error('Object length mismatch.');
       return { bytes, checksum: artifact.checksum };
-    } catch {
+    } catch (cause) {
+      serviceLog('warn', 'documents.archive.read.failure', errorDetails(cause));
       await c.quoteArtifacts.updateOne(
         { _id: key, checksum: artifact.checksum },
         { $set: { state: 'damaged' } },
@@ -1120,11 +1121,8 @@ export function quotationService(
     });
     try {
       await runtime.verifier.send(identity.address, code);
-    } catch {
-      console.warn({
-        event: 'verification.delivery.failure',
-        operationId: randomUUID(),
-      });
+    } catch (cause) {
+      serviceLog('warn', 'verification.delivery.failure', errorDetails(cause));
       await c.quoteVerification.deleteOne({ _id: challenge });
       return error(
         503,

@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fixture, draft, event } from './crewFixture.js';
+import { rehearseBackup } from './backupRehearsal.js';
 import {
   checksum,
   quotationExpiry,
@@ -2877,6 +2878,19 @@ test(
       'manager',
       403,
     );
+    const restoreUri = process.env.SHREE_RESTORE_TEST_MONGODB_URI;
+    if (restoreUri) {
+      await t.test(
+        'Encrypted backup and isolated restore of the completed lifecycle',
+        (rehearsal) =>
+          rehearseBackup(
+            rehearsal,
+            f,
+            { id: original._id.split(':')[0], hash: original.checksum! },
+            restoreUri,
+          ),
+      );
+    }
   },
 );
 test(
