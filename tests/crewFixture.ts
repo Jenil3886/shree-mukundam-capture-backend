@@ -24,7 +24,15 @@ export const draft = {
     events: [event],
     deliverables: ['Highlight Film'],
     price: 35000,
-    paymentTerms: [{ id: 'delivery', name: 'On final delivery', paymentTrigger: 'delivery', mode: 'remaining', value: 0 }],
+    paymentTerms: [
+      {
+        id: 'delivery',
+        name: 'On final delivery',
+        paymentTrigger: 'delivery',
+        mode: 'remaining',
+        value: 0,
+      },
+    ],
     extras: 2500,
     discount: 2500,
     terms: '',
@@ -37,6 +45,15 @@ export async function fixture(
   studio?: string,
   quotation?: (origin: string) => QuotationRuntime | Promise<QuotationRuntime>,
   portfolio?: string,
+  healthOptions?: Pick<
+    Parameters<typeof createApp>[0],
+    | 'backupOptions'
+    | 'verifySmtp'
+    | 'backupStatusFile'
+    | 'frontendErrorReporting'
+    | 'storage'
+    | 'workspaceAccess'
+  >,
 ) {
   const uri = process.env.IAM_TEST_MONGODB_URI!;
   const client = await MongoClient.connect(uri);
@@ -87,20 +104,22 @@ export async function fixture(
       createdAt: new Date(),
     });
   }
-  const buildApp = async () => createApp({
-    db,
-    quotationRuntime: await quotation?.(origin),
-    auth: {
-      origin: portfolio ? origin : 'http://localhost:5175',
-      studioOrigin: origin,
-      secure: false,
-      sameSite: 'lax',
-    },
-    workspaceAccess: { adminEmails: new Set() },
-    ...(studio && {
-      hostedFrontends: { studio, portfolio: portfolio ?? studio + '/unused' },
-    }),
-  });
+  const buildApp = async () =>
+    createApp({
+      db,
+      quotationRuntime: await quotation?.(origin),
+      auth: {
+        origin: portfolio ? origin : 'http://localhost:5175',
+        studioOrigin: origin,
+        secure: false,
+        sameSite: 'lax',
+      },
+      workspaceAccess: { adminEmails: new Set() },
+      ...healthOptions,
+      ...(studio && {
+        hostedFrontends: { studio, portfolio: portfolio ?? studio + '/unused' },
+      }),
+    });
   async function attach() {
     const app = await buildApp();
     server.on('request', app);
@@ -172,5 +191,16 @@ export async function fixture(
     assert.equal(r.status, status, JSON.stringify(body).slice(0, 400));
     return body.result?.id;
   }
-  return { db, c, call, send, current, origin, password, members, restart, disconnectNextWorkspaceResponse };
+  return {
+    db,
+    c,
+    call,
+    send,
+    current,
+    origin,
+    password,
+    members,
+    restart,
+    disconnectNextWorkspaceResponse,
+  };
 }

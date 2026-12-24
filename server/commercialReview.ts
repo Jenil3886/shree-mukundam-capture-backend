@@ -1,10 +1,11 @@
+import { isProduction } from './environment.js';
 import type { Estimate } from './structuredEstimate.js';
 import type { QuoteConfiguration } from './quotationContent.js';
 import { WorkspaceError } from './workspaceCommands.js';
 
 export function checkContacts(
   c: QuoteConfiguration,
-  production = process.env.NODE_ENV === 'production',
+  production = isProduction(),
 ) {
   if (
     production &&

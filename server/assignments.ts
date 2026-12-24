@@ -757,18 +757,7 @@ export function assignmentRoutes(c: StudioCollections, client: MongoClient) {
       c.workAssignments.countDocuments(filter),
       c.workAssignments.distinct('role'),
     ]);
-    const projects = await c.editingJobs
-      .find({}, { projection: { name: 1, ref: 1 } })
-      .toArray();
-    res.json({
-      items,
-      total,
-      roles,
-      projects: projects.map((j) => ({
-        id: j._id,
-        title: j.name + ' · ' + j.ref,
-      })),
-    });
+    res.json({ items, total, roles });
   });
   router.get('/availability', async (req, res) => {
     const query = z

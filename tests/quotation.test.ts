@@ -1,3 +1,4 @@
+import type { Document as MongoDocument } from 'mongodb';
 import { sampleProcessTree } from './localResourceSample.js';
 import { sampleDefaults } from './estimateDefaultsFixture.js';
 import assert from 'node:assert/strict';
@@ -8,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fixture, draft, event } from './crewFixture.js';
+import { rehearseBackup } from './backupRehearsal.js';
 import {
   checksum,
   quotationExpiry,
@@ -15,6 +17,7 @@ import {
 } from '../server/quotationContent.js';
 import {
   chromeQuotationRenderer,
+  documentAssets,
   privateLocalStorage,
   type QuotationRuntime,
 } from '../server/quotationArtifacts.js';
@@ -286,17 +289,7 @@ async function local(
   const temp = await mkdtemp(join(tmpdir(), 'shree-quotation-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const mail = new Map<string, string>();
-  const paths = {
-    logo: join(studio!, 'public/brand/shree-capture-dark.png'),
-    serif: join(
-      studio!,
-      'node_modules/@fontsource/cormorant-garamond/files/cormorant-garamond-latin-600-normal.woff2',
-    ),
-    sans: join(
-      studio!,
-      'node_modules/@fontsource/dm-sans/files/dm-sans-latin-400-normal.woff2',
-    ),
-  };
+  const paths = documentAssets;
   const storage = privateLocalStorage(temp);
   let instant = new Date('2026-12-17T10:00:00.000Z');
   const f = await fixture(t, join(studio!, 'dist'), (origin) => {
@@ -317,6 +310,10 @@ async function local(
     };
     return customize?.(value) ?? value;
   });
+  // The fixture's clock is historical. MongoDB's TTL monitor uses wall time
+  // and can delete its challenges before the service checks fixture time.
+  // Keep expiry enforcement in the service and disable cleanup only here.
+  await f.c.quoteVerification.dropIndex('expiresAt_1');
   await sampleDefaults(f.c);
   async function staff(
     path: string,
@@ -469,7 +466,10 @@ test(
       preview.previewHtml,
       /Payment schedule|Sample only|>Discount</i,
     );
-    assert.match(preview.previewHtml, /Terms &amp; Conditions[\s\S]*Payment milestones for this quotation[\s\S]*Session fee/);
+    assert.match(
+      preview.previewHtml,
+      /Terms &amp; Conditions[\s\S]*Payment milestones for this quotation[\s\S]*Session fee/,
+    );
     const disclosure = 'Configured tax disclosure for this test.';
     const withTax = quotationBody({ ...preview, taxStatement: disclosure });
     assert.match(
@@ -529,17 +529,26 @@ test(
     assert.equal(view.state, 'issued');
     assert.equal(preview.number, 'Draft');
     assert.equal(view.content.number, 'EST-000001');
-    assert.equal(view.filename, 'ShreeCapture_Quotation_EST-000001-V1_Mira-and-Dev_2026-12-17.pdf');
+    assert.equal(
+      view.filename,
+      'ShreeCapture_Quotation_EST-000001-V1_Mira-and-Dev_2026-12-17.pdf',
+    );
     assert.doesNotMatch(
       JSON.stringify(view),
       /PRIVATE-STAFF-OUTPUT-MARKER|fixture@example/,
     );
     assert.equal((await f.publicResponse('view', id)).status, 404);
     const file = await f.publicResponse('pdf', access.token);
-    assert.match(file.headers.get('content-disposition')!, /ShreeCapture_Quotation_EST-000001-V1_Mira-and-Dev_2026-12-17\.pdf/);
+    assert.match(
+      file.headers.get('content-disposition')!,
+      /ShreeCapture_Quotation_EST-000001-V1_Mira-and-Dev_2026-12-17\.pdf/,
+    );
     const clientBytes = Buffer.from(await file.arrayBuffer());
     const staffFile = await f.call('quotations/' + id + '/1/pdf');
-    assert.equal(staffFile.headers.get('content-disposition'), file.headers.get('content-disposition'));
+    assert.equal(
+      staffFile.headers.get('content-disposition'),
+      file.headers.get('content-disposition'),
+    );
     assert.deepEqual(Buffer.from(await staffFile.arrayBuffer()), portraitPdf);
     assert.deepEqual(clientBytes, portraitPdf);
 
@@ -573,7 +582,8 @@ test(
     await page.getByRole('button', { name: 'Download archived PDF' }).click();
     const downloaded = await download;
     assert.equal(downloaded.suggestedFilename(), view.filename);
-    if (output) await downloaded.saveAs(join(output, downloaded.suggestedFilename()));
+    if (output)
+      await downloaded.saveAs(join(output, downloaded.suggestedFilename()));
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth),
       390,
@@ -831,7 +841,10 @@ test(
       weddingPreview.previewHtml,
       /<h2>Payment schedule<\/h2>/,
     );
-    assert.match(weddingPreview.previewHtml, /Terms &amp; Conditions[\s\S]*Payment milestones for this quotation[\s\S]*₹1,06,750[\s\S]*₹64,050[\s\S]*₹42,700/);
+    assert.match(
+      weddingPreview.previewHtml,
+      /Terms &amp; Conditions[\s\S]*Payment milestones for this quotation[\s\S]*₹1,06,750[\s\S]*₹64,050[\s\S]*₹42,700/,
+    );
     assert.deepEqual(
       weddingPreview.milestones.map(
         (m: { amountPaise: number }) => m.amountPaise,
@@ -1053,7 +1066,9 @@ test(
       .waitFor();
     const revised = await f.c.quoteIssues.findOne({ _id: weddingId + ':2' });
     assert.ok(revised?.content.number);
-    await staffPage.getByText(revised.content.number + ' · V2 · Issued', { exact: true }).waitFor();
+    await staffPage
+      .getByText(revised.content.number + ' · V2 · Issued', { exact: true })
+      .waitFor();
     await staffPage.getByRole('link', { name: 'Archived PDF V2' }).waitFor();
     if (output) {
       await staffPage
@@ -1116,16 +1131,24 @@ test(
     };
     const normal = await Promise.all(Array.from({ length: 12 }, read));
     const captureResources = process.env.SHREE_SAMPLE_RESOURCES === 'true';
-    const normalResources = captureResources ? await sampleProcessTree() : undefined;
+    const normalResources = captureResources
+      ? await sampleProcessTree()
+      : undefined;
     const start = performance.now();
     const cpuBefore = process.cpuUsage();
     await Promise.all(ids.map((id) => f.staff('issue', quotationInput(id))));
     await startedRendering.promise;
     const whileHeld = [];
     try {
-      whileHeld.push(...await Promise.all(Array.from({ length: 12 }, read)));
-      assert.equal(await f.c.quoteArtifacts.countDocuments({ state: 'ready' }), 0);
-      assert.equal(await f.c.quoteArtifacts.countDocuments({ state: 'pending' }), 2);
+      whileHeld.push(...(await Promise.all(Array.from({ length: 12 }, read))));
+      assert.equal(
+        await f.c.quoteArtifacts.countDocuments({ state: 'ready' }),
+        0,
+      );
+      assert.equal(
+        await f.c.quoteArtifacts.countDocuments({ state: 'pending' }),
+        2,
+      );
     } finally {
       allowRender.resolve();
     }
@@ -1133,7 +1156,14 @@ test(
     const samples = [];
     const whileRendering = [];
     let archived = false;
-    void results.then(() => { archived = true; }, () => { archived = true; });
+    void results.then(
+      () => {
+        archived = true;
+      },
+      () => {
+        archived = true;
+      },
+    );
     do {
       whileRendering.push(await read());
       if (captureResources) samples.push(await sampleProcessTree());
@@ -1141,23 +1171,27 @@ test(
     } while (!archived);
     await results;
     const cpu = process.cpuUsage(cpuBefore);
-    t.diagnostic(JSON.stringify({
-      peakConcurrentRenders: peak,
-      archiveBatchMs: Math.round(performance.now() - start),
-      nodeCpuMsDuringBatch: Math.round((cpu.user + cpu.system) / 1000),
-      archived: ids.length,
-      normalApiMaxMs: Math.max(...normal),
-      heldRenderApiMaxMs: Math.max(...whileHeld),
-      renderingApiMaxMs: Math.max(...whileRendering),
-      renderingApiReads: whileRendering.length,
-      normalResources,
-      renderResourcePeak: samples.length ? {
-        rssMiB: Math.max(...samples.map((row) => row.rssMiB)),
-        cpuPercent: Math.max(...samples.map((row) => row.cpuPercent)),
-        processes: Math.max(...samples.map((row) => row.processes)),
-        samples: samples.length,
-      } : undefined,
-    }));
+    t.diagnostic(
+      JSON.stringify({
+        peakConcurrentRenders: peak,
+        archiveBatchMs: Math.round(performance.now() - start),
+        nodeCpuMsDuringBatch: Math.round((cpu.user + cpu.system) / 1000),
+        archived: ids.length,
+        normalApiMaxMs: Math.max(...normal),
+        heldRenderApiMaxMs: Math.max(...whileHeld),
+        renderingApiMaxMs: Math.max(...whileRendering),
+        renderingApiReads: whileRendering.length,
+        normalResources,
+        renderResourcePeak: samples.length
+          ? {
+              rssMiB: Math.max(...samples.map((row) => row.rssMiB)),
+              cpuPercent: Math.max(...samples.map((row) => row.cpuPercent)),
+              processes: Math.max(...samples.map((row) => row.processes)),
+              samples: samples.length,
+            }
+          : undefined,
+      }),
+    );
     assert.equal(peak, 1);
   },
 );
@@ -1480,7 +1514,9 @@ test('commercial checks separate blocking inconsistencies and reviewable fulfilm
   d.events[1].requirements[0].variant = '10 × 20';
   d.deliverables[4].deliveryMethod = 'Online gallery';
   d.milestones[0].due.anchor = 'booking';
-  assert.ok(!commercialReview(d).some(x => x.message.includes('advance required')));
+  assert.ok(
+    !commercialReview(d).some((x) => x.message.includes('advance required')),
+  );
   d.milestones[0].due.days = -1;
   d.events[0].start = '';
   d.deliverables[4].specifications.copies = 2;
@@ -2429,6 +2465,17 @@ test(
         checksum(await recovered.read(pdf!.key, pdf!.objectVersion!)),
         proof!.pdfChecksum,
       );
+      for (const artifact of await c.quoteArtifacts.find().toArray()) {
+        const restoredBytes = await recovered.read(
+          artifact.key,
+          artifact.objectVersion!,
+        );
+        const sourceBytes = await f.storage.read(
+          artifact.key,
+          artifact.objectVersion!,
+        );
+        assert.deepEqual(restoredBytes, sourceBytes);
+      }
       const ws = await c.workspaceData.findOne({ _id: 'studio' });
       assert.equal(ws?.data.payments.length, 1);
       assert.equal(ws?.data.payments[0].splits?.[0].paise, 100000);
@@ -2454,6 +2501,8 @@ test(
         'quoteConfiguration',
         'quotePolicyVersions',
         'estimateDrafts',
+        'estimateVersions',
+        'documentNumbers',
         'estimateWriteReceipts',
         'users',
         'quoteIssues',
@@ -2522,9 +2571,15 @@ test(
         }),
       });
     const enquiryId = uid();
-    const inquiry = await sendEnquiry('  Ring Ceremony / family portraits  ', enquiryId);
+    const inquiry = await sendEnquiry(
+      '  Ring Ceremony / family portraits  ',
+      enquiryId,
+    );
     assert.equal(inquiry.status, 201);
-    assert.equal((await sendEnquiry('Ring Ceremony / family portraits', enquiryId)).status, 200);
+    assert.equal(
+      (await sendEnquiry('Ring Ceremony / family portraits', enquiryId)).status,
+      200,
+    );
     const stored = (await f.current()).data.leads;
     assert.equal(stored.length, 1);
     const lead = stored[0];
@@ -2533,14 +2588,33 @@ test(
     assert.equal((await sendEnquiry('Portrait', uid())).status, 201);
     assert.equal((await sendEnquiry('', uid())).status, 201);
     assert.equal((await sendEnquiry('x'.repeat(151), uid())).status, 422);
-    assert.deepEqual((await f.current()).data.leads.map((entry) => entry.shoot?.category), [
-      'Ring Ceremony / family portraits', 'Portrait', '',
-    ]);
+    assert.deepEqual(
+      (await f.current()).data.leads.map((entry) => entry.shoot?.category),
+      ['Ring Ceremony / family portraits', 'Portrait', ''],
+    );
     const d = portrait();
     d.milestones = [
-      { id: uid(), name: 'Booking Advance', mode: 'percentage', value: 1000, due: { anchor: 'booking' } },
-      { id: uid(), name: 'Event Completion Payment', mode: 'percentage', value: 5000, due: { anchor: 'event-end' } },
-      { id: uid(), name: 'Final Delivery Payment', mode: 'percentage', value: 4000, due: { anchor: 'delivery' } },
+      {
+        id: uid(),
+        name: 'Booking Advance',
+        mode: 'percentage',
+        value: 1000,
+        due: { anchor: 'booking' },
+      },
+      {
+        id: uid(),
+        name: 'Event Completion Payment',
+        mode: 'percentage',
+        value: 5000,
+        due: { anchor: 'event-end' },
+      },
+      {
+        id: uid(),
+        name: 'Final Delivery Payment',
+        mode: 'percentage',
+        value: 4000,
+        due: { anchor: 'delivery' },
+      },
     ];
     const created = await f.call('structured-estimates/versions', {
       leadId: lead.id,
@@ -2552,9 +2626,14 @@ test(
     assert.equal(created.status, 200);
     const { id } = await created.json();
     const saved = (await f.current()).data;
-    const clientRecord = saved.clients.find((record) => record.id === saved.leads[0].clientId);
+    const clientRecord = saved.clients.find(
+      (record) => record.id === saved.leads[0].clientId,
+    );
     assert.equal(clientRecord?.name, client.name);
-    assert.equal(saved.quotes.find((record) => record.id === id)?.number, undefined);
+    assert.equal(
+      saved.quotes.find((record) => record.id === id)?.number,
+      undefined,
+    );
     const draftPreview = await f.staff('preview', quotationInput(id));
     assert.match(draftPreview.previewHtml, /Edited portraits/);
     assert.equal(await f.c.quoteIssues.countDocuments({ quoteId: id }), 0);
@@ -2572,8 +2651,16 @@ test(
     await f.waitArtifact(id + ':2');
     const download = await f.call('quotations/' + id + '/2/pdf');
     assert.equal(download.status, 200);
-    assert.match(download.headers.get('content-disposition') ?? '', /ShreeCapture_Quotation_EST-\d{6}-V2_Mira-and-Dev_2026-12-17\.pdf/);
-    assert.equal(Buffer.from(await download.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
+    assert.match(
+      download.headers.get('content-disposition') ?? '',
+      /ShreeCapture_Quotation_EST-\d{6}-V2_Mira-and-Dev_2026-12-17\.pdf/,
+    );
+    assert.equal(
+      Buffer.from(await download.arrayBuffer())
+        .subarray(0, 5)
+        .toString(),
+      '%PDF-',
+    );
     assert.equal((await f.publicCall('view', link.token)).state, 'superseded');
     const { token } = await f.share(id, 2),
       view = await f.publicCall('view', token);
@@ -2595,7 +2682,12 @@ test(
         action,
       });
     const preview = () => act({ type: 'preview' });
-    assert.deepEqual((await preview()).milestones.map((term: { amountPaise: number }) => term.amountPaise), [125000, 625001, 500000]);
+    assert.deepEqual(
+      (await preview()).milestones.map(
+        (term: { amountPaise: number }) => term.amountPaise,
+      ),
+      [125000, 625001, 500000],
+    );
     await act({
       type: 'approve',
       required: 125000,
@@ -2627,7 +2719,9 @@ test(
       },
     };
     f.disconnectNextWorkspaceResponse('quotations/operations');
-    await assert.rejects(f.call('quotations/operations', confirm), { name: 'TypeError' });
+    await assert.rejects(f.call('quotations/operations', confirm), {
+      name: 'TypeError',
+    });
     assert.equal((await f.current()).data.bookings.length, 1);
     const { bookingId } = await f.staff('operations', confirm);
     assert.equal((await f.current()).data.bookings[0].id, bookingId);
@@ -2676,27 +2770,54 @@ test(
       approver: client.name,
       reason: 'Signed gallery handoff',
     });
-    const booking = (await f.current()).data.bookings.find((record) => record.id === bookingId)!;
-    assert.deepEqual(booking.events.map(({ date }) => date), ['2027-01-16']);
-    assert.equal(slot?.intervals[0].report.slice(0, 10), booking.events[0].date);
-    for (const [paise, reference] of [[275001, 'POR-005'], [925000, 'POR-006']] as const) {
+    const booking = (await f.current()).data.bookings.find(
+      (record) => record.id === bookingId,
+    )!;
+    assert.deepEqual(
+      booking.events.map(({ date }) => date),
+      ['2027-01-16'],
+    );
+    assert.equal(
+      slot?.intervals[0].report.slice(0, 10),
+      booking.events[0].date,
+    );
+    for (const [paise, reference] of [
+      [275001, 'POR-005'],
+      [925000, 'POR-006'],
+    ] as const) {
       const payment = {
         requestId: uid(),
         client: booking.clientId,
         revision: (await f.current()).revision,
         operation: {
-          type: 'collect', autoProject: bookingId, paise, reference,
-          date: '2026-12-17', mode: 'UPI', note: '', splits: [],
+          type: 'collect',
+          autoProject: bookingId,
+          paise,
+          reference,
+          date: '2026-12-17',
+          mode: 'UPI',
+          note: '',
+          splits: [],
         },
       };
       f.disconnectNextWorkspaceResponse('billing');
       await assert.rejects(f.call('billing', payment), { name: 'TypeError' });
-      assert.equal((await f.current()).data.payments.filter((row) => row.reference === reference).length, 1);
+      assert.equal(
+        (await f.current()).data.payments.filter(
+          (row) => row.reference === reference,
+        ).length,
+        1,
+      );
       // The server committed before the response socket closed.
 
       const replay = await f.call('billing', payment);
       assert.equal(replay.status, 200);
-      assert.equal((await f.current()).data.payments.filter((row) => row.reference === reference).length, 1);
+      assert.equal(
+        (await f.current()).data.payments.filter(
+          (row) => row.reference === reference,
+        ).length,
+        1,
+      );
     }
     const end = await preview();
     assert.equal(end.actual.cash, 1250001);
@@ -2704,19 +2825,33 @@ test(
     assert.equal(end.outputs[0].quantity, 26);
     assert.equal(booking.clientId, lead.clientId);
     const expense = await f.send({
-      type: 'expense.create', bookingId, vendor: 'Local studio hire',
-      category: 'Studio hire', date: '2026-12-17', total: 900,
+      type: 'expense.create',
+      bookingId,
+      vendor: 'Local studio hire',
+      category: 'Studio hire',
+      date: '2026-12-17',
+      total: 900,
     });
-    await f.send({ type: 'expense.pay', id: expense, date: '2026-12-17', amount: 900 });
+    await f.send({
+      type: 'expense.pay',
+      id: expense,
+      date: '2026-12-17',
+      amount: 900,
+    });
     const billId = await f.send({ type: 'bill.issue', id: bookingId });
     const archive = (await f.current()).data.documents;
     const bill = archive.find((doc) => doc.id === billId);
     assert.match(bill?.number ?? '', /^INV-\d{6}$/);
     const receipts = archive.filter((doc) => doc.kind === 'Payment Receipt');
     assert.equal(receipts.length, 3);
-    assert.deepEqual(receipts.map(({ number }) => number), ['RCP-000001', 'RCP-000002', 'RCP-000003']);
+    assert.deepEqual(
+      receipts.map(({ number }) => number),
+      ['RCP-000001', 'RCP-000002', 'RCP-000003'],
+    );
     const report = await (await f.call('reports')).json();
-    const project = report.projects.find((row: { id: string }) => row.id === bookingId);
+    const project = report.projects.find(
+      (row: { id: string }) => row.id === bookingId,
+    );
     assert.equal(project.paid, 1250001);
     assert.equal(project.due, 0);
     assert.equal(project.value, 1250001);
@@ -2743,6 +2878,19 @@ test(
       'manager',
       403,
     );
+    const restoreUri = process.env.SHREE_RESTORE_TEST_MONGODB_URI;
+    if (restoreUri) {
+      await t.test(
+        'Encrypted backup and isolated restore of the completed lifecycle',
+        (rehearsal) =>
+          rehearseBackup(
+            rehearsal,
+            f,
+            { id: original._id.split(':')[0], hash: original.checksum! },
+            restoreUri,
+          ),
+      );
+    }
   },
 );
 test(
@@ -3193,6 +3341,85 @@ test(
       store.read(recovered.key, 'other-version'),
       /Missing archived version/,
     );
+    // Restore records and the original versioned object together to a fresh
+    // synthetic namespace and independent in-memory provider bucket.
+    const names = [
+      'workspaceData',
+      'estimateVersions',
+      'estimateWriteReceipts',
+      'documentNumbers',
+      'quoteIssues',
+      'quoteArtifacts',
+      'quoteEvidence',
+      'quoteActivity',
+      'workspaceAudit',
+    ];
+    const checkpoint = new Map<string, MongoDocument[]>();
+    for (const name of names)
+      checkpoint.set(
+        name,
+        await f.db.collection(name).find().sort({ _id: 1 }).toArray(),
+      );
+    const archivedBytes = await store.read(
+      recovered.key,
+      recovered.objectVersion!,
+    );
+    const copiedObjects = new Map(
+      [...objects].map(([path, object]) => [
+        path,
+        { ...object, bytes: Buffer.from(object.bytes) },
+      ]),
+    );
+    const restoredDb = f.db.client.db(
+      'staging_test_' + uid().replaceAll('-', ''),
+    );
+    try {
+      for (const [name, rows] of checkpoint) {
+        if (rows.length) await restoredDb.collection(name).insertMany(rows);
+        assert.deepEqual(
+          await restoredDb.collection(name).find().sort({ _id: 1 }).toArray(),
+          rows,
+          name,
+        );
+      }
+      const restoredStore = await prepareS3QuotationArchive({
+        ...archive,
+        commands: {
+          ...commands,
+          async get(input) {
+            const found = copiedObjects.get(input.Key);
+            assert.equal(input.VersionId, found?.version);
+            assert.ok(found);
+            return {
+              VersionId: found.version,
+              ChecksumSHA256: found.hash,
+              ContentLength: found.bytes.length,
+              ContentType: 'application/pdf',
+              ObjectLockMode: 'COMPLIANCE',
+              ObjectLockRetainUntilDate: new Date(Date.now() + 20 * 86400000),
+              ServerSideEncryption: 'aws:kms',
+              SSEKMSKeyId: kmsKeyArn,
+              Body: (async function* () {
+                yield Buffer.from(found.bytes);
+              })(),
+            };
+          },
+        },
+      });
+      const artifact = await studioCollections(
+        restoredDb,
+      ).quoteArtifacts.findOne({ _id: id + ':1' });
+      assert.ok(artifact?.objectVersion);
+      const restoredPdf = await restoredStore.read(
+        artifact.key,
+        artifact.objectVersion,
+      );
+      assert.deepEqual(restoredPdf, archivedBytes);
+      assert.equal(checksum(restoredPdf), recovered.checksum);
+      assert.equal(renders, 1);
+    } finally {
+      await restoredDb.dropDatabase();
+    }
     corruptRead = true;
     await assert.rejects(
       store.read(recovered.key, recovered.objectVersion!),
@@ -3243,51 +3470,150 @@ test(
   },
 );
 
-test('flexible collections preserve approved timing, partial advances and credit through reversals', opsTest, async t => {
-  const f = await operationsFixture(t);
-  const d = portrait();
-  d.discount = {mode:'fixed', value:100000};
-  d.milestones = [
-    {id:uid(),name:'Booking Advance',mode:'percentage',value:1000,due:{anchor:'booking'}},
-    {id:uid(),name:'Event Completion Payment',mode:'percentage',value:5000,due:{anchor:'event-end'}},
-    {id:uid(),name:'Final Delivery Payment',mode:'percentage',value:4000,due:{anchor:'delivery'}},
-  ];
-  const p = await f.accept(d);
-  const before = await p.preview();
-  assert.equal(before.expectedAdvance,115000);
-  assert.deepEqual(before.milestones.map((m:{amountPaise:number})=>m.amountPaise),[115000,575001,460000]);
-  await p.act({type:'approve',required:115000,reason:'As agreed'});
-  await p.act({type:'collect',paise:50000,date:'2026-12-17',mode:'UPI',reference:'partial',reason:'Bank record'});
-  await p.act({type:'verify',payment:(await p.preview()).advances[0].payment,reason:'Bank confirmed'});
-  const confirm = await p.confirm();
-  await f.staff('operations',confirm,409);
-  const {bookingId:project} = await f.staff('operations',{...confirm,requestId:uid(),action:{...confirm.action,advanceException:'Owner allows balance after booking'}});
-  const booking=(await f.current()).data.bookings[0];
-  const write=async(operation:object, status=200,role='owner')=>{
-    const res=await f.call('billing',{client:booking.clientId,revision:(await f.current()).revision,operation,requestId:uid()},role);
-    assert.equal(res.status,status,await res.text());
-  };
-  const collect=(paise:number)=>write({type:'collect',autoProject:project,paise,date:'2026-12-17',mode:'Cash',reference:uid(),note:'',splits:[]});
-  const ledger=async()=> (await f.call('billing')).json();
-  const timing={type:'timing',project,milestone:d.milestones[0].id,due:'2027-01-15',reason:'Client requested more time'};
-  await write(timing,403,'manager');
-  await write(timing);
-  assert.equal((await p.preview()).milestones[0].date,timing.due);
-  await collect(100000);
-  assert.deepEqual((await ledger()).payments.at(-1).splits.map((s:{paise:number})=>s.paise),[65000,35000]);
-  await write({type:'collect',paise:50000,date:'2026-12-17',mode:'Cash',reference:uid(),note:'',splits:[{project,milestone:d.milestones[2].id,paise:50000}]});
-  await collect(1000001);
-  const paid = await ledger();
-  assert.equal(paid.projects[0].remaining,0);
-  const payment=paid.payments.at(-1);
-  assert.equal(payment.available,50000);
-  const reverse={type:'reverse',payment:payment.id,kind:'Refund',paise:50000,reason:'Refund excess'};
-  await write(reverse);
-  await write(reverse,422);
-  await write({...reverse,kind:'Correction',project,milestone:d.milestones[2].id,paise:2000});
-  assert.equal((await ledger()).projects[0].remaining,2000);
-  await collect(2000);
-  assert.equal((await ledger()).projects[0].paid,1150001);
-  assert.deepEqual((await f.current()).data.bookings[0].milestones,booking.milestones);
-  assert.equal(await f.c.workspaceAudit.countDocuments({action:'billing.timing'}),1);
-});
+test(
+  'flexible collections preserve approved timing, partial advances and credit through reversals',
+  opsTest,
+  async (t) => {
+    const f = await operationsFixture(t);
+    const d = portrait();
+    d.discount = { mode: 'fixed', value: 100000 };
+    d.milestones = [
+      {
+        id: uid(),
+        name: 'Booking Advance',
+        mode: 'percentage',
+        value: 1000,
+        due: { anchor: 'booking' },
+      },
+      {
+        id: uid(),
+        name: 'Event Completion Payment',
+        mode: 'percentage',
+        value: 5000,
+        due: { anchor: 'event-end' },
+      },
+      {
+        id: uid(),
+        name: 'Final Delivery Payment',
+        mode: 'percentage',
+        value: 4000,
+        due: { anchor: 'delivery' },
+      },
+    ];
+    const p = await f.accept(d);
+    const before = await p.preview();
+    assert.equal(before.expectedAdvance, 115000);
+    assert.deepEqual(
+      before.milestones.map((m: { amountPaise: number }) => m.amountPaise),
+      [115000, 575001, 460000],
+    );
+    await p.act({ type: 'approve', required: 115000, reason: 'As agreed' });
+    await p.act({
+      type: 'collect',
+      paise: 50000,
+      date: '2026-12-17',
+      mode: 'UPI',
+      reference: 'partial',
+      reason: 'Bank record',
+    });
+    await p.act({
+      type: 'verify',
+      payment: (await p.preview()).advances[0].payment,
+      reason: 'Bank confirmed',
+    });
+    const confirm = await p.confirm();
+    await f.staff('operations', confirm, 409);
+    const { bookingId: project } = await f.staff('operations', {
+      ...confirm,
+      requestId: uid(),
+      action: {
+        ...confirm.action,
+        advanceException: 'Owner allows balance after booking',
+      },
+    });
+    const booking = (await f.current()).data.bookings[0];
+    const write = async (operation: object, status = 200, role = 'owner') => {
+      const res = await f.call(
+        'billing',
+        {
+          client: booking.clientId,
+          revision: (await f.current()).revision,
+          operation,
+          requestId: uid(),
+        },
+        role,
+      );
+      assert.equal(res.status, status, await res.text());
+    };
+    const collect = (paise: number) =>
+      write({
+        type: 'collect',
+        autoProject: project,
+        paise,
+        date: '2026-12-17',
+        mode: 'Cash',
+        reference: uid(),
+        note: '',
+        splits: [],
+      });
+    const ledger = async () => (await f.call('billing')).json();
+    const timing = {
+      type: 'timing',
+      project,
+      milestone: d.milestones[0].id,
+      due: '2027-01-15',
+      reason: 'Client requested more time',
+    };
+    await write(timing, 403, 'manager');
+    await write(timing);
+    assert.equal((await p.preview()).milestones[0].date, timing.due);
+    await collect(100000);
+    assert.deepEqual(
+      (await ledger()).payments
+        .at(-1)
+        .splits.map((s: { paise: number }) => s.paise),
+      [65000, 35000],
+    );
+    await write({
+      type: 'collect',
+      paise: 50000,
+      date: '2026-12-17',
+      mode: 'Cash',
+      reference: uid(),
+      note: '',
+      splits: [{ project, milestone: d.milestones[2].id, paise: 50000 }],
+    });
+    await collect(1000001);
+    const paid = await ledger();
+    assert.equal(paid.projects[0].remaining, 0);
+    const payment = paid.payments.at(-1);
+    assert.equal(payment.available, 50000);
+    const reverse = {
+      type: 'reverse',
+      payment: payment.id,
+      kind: 'Refund',
+      paise: 50000,
+      reason: 'Refund excess',
+    };
+    await write(reverse);
+    await write(reverse, 422);
+    await write({
+      ...reverse,
+      kind: 'Correction',
+      project,
+      milestone: d.milestones[2].id,
+      paise: 2000,
+    });
+    assert.equal((await ledger()).projects[0].remaining, 2000);
+    await collect(2000);
+    assert.equal((await ledger()).projects[0].paid, 1150001);
+    assert.deepEqual(
+      (await f.current()).data.bookings[0].milestones,
+      booking.milestones,
+    );
+    assert.equal(
+      await f.c.workspaceAudit.countDocuments({ action: 'billing.timing' }),
+      1,
+    );
+  },
+);

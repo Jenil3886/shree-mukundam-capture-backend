@@ -1,10 +1,22 @@
+import { operationsRoutes } from './operations.js';
+import { salesRoutes } from './sales.js';
+import { clientRoutes } from './clients.js';
+import { issueInvitation, securityNotice } from './invitation.js';
+import { withinLimit } from './authRateLimit.js';
 import { documentRegister } from './documentRegister.js';
 import { auditDocumentNumbers } from './documentAudit.js';
-import { claimNewDocuments, prepareDocumentSequences } from './documentNumbers.js';
+import {
+  claimNewDocuments,
+  prepareDocumentSequences,
+} from './documentNumbers.js';
 import { documentDay, workspaceDocumentFilename } from './documentNames.js';
-import { estimateDefaults, requireDefaults, contactLinks } from './estimateDefaults.js';
+import {
+  estimateDefaults,
+  requireDefaults,
+  contactLinks,
+} from './estimateDefaults.js';
 import { structuredEstimateRoutes } from './structuredEstimateRoutes.js';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { MongoServerError, type Collection, type MongoClient } from 'mongodb';
 import { crewTotal } from './crew.js';
@@ -13,7 +25,8 @@ import {
   syncSchedule,
   openBookingPositions,
 } from './assignments.js';
-import { readReport } from './reporting.js';
+import { readReport, financialOverview } from './reporting.js';
+import { summarizeReport } from './reportSummary.js';
 import { teamPayRoutes } from './teamPay.js';
 import { allocateInOrder, billingRoutes, post, report } from './billing.js';
 import { editingRoutes, cancelEditing } from './editing.js';
@@ -67,6 +80,7 @@ export function workspaceRecords(
   collections: StudioCollections,
   access: WorkspaceAccessOptions & { studioOrigin?: string },
   client: MongoClient,
+  recheckAccount: (email: string) => void,
 ) {
   const {
     workspaceData,
@@ -77,6 +91,24 @@ export function workspaceRecords(
     workspaceAccessLocks,
   } = collections;
   const router = Router();
+
+  // Both routes return the broad legacy payload, including command replays.
+  function requireWorkspaceRead(actor: Identity) {
+    if (
+      ![
+        'clients',
+        'enquiries',
+        'estimates',
+        'bookings',
+        'calendar',
+        'delivery',
+        'finance',
+        'documents',
+        'members',
+      ].every((area) => hasPermission(actor.role, area + '.read'))
+    )
+      throw new WorkspaceError(403, 'Workspace access required.');
+  }
 
   async function getData(): Promise<WorkspaceDocument> {
     const found = await workspaceData.findOne({ _id: 'studio' });
@@ -129,9 +161,11 @@ export function workspaceRecords(
   };
 
   async function verifyCurrentPassword(email: string, value: unknown) {
+    if (!(await withinLimit(collections.limits, 'reauth:' + email, 15)))
+      throw new WorkspaceError(429, 'Try again later.');
     const account = await users.findOne({
       _id: email,
-      status: { $ne: 'suspended' },
+      status: { $nin: ['suspended', 'deactivated'] },
     });
     if (
       typeof value !== 'string' ||
@@ -160,109 +194,103 @@ export function workspaceRecords(
     });
   }
 
-  async function invite(
-    email: string,
-    name: string,
-    role: string,
-    memberId: string | undefined,
-    actor: string,
-  ) {
-    if (!access.mail || !access.studioOrigin)
-      throw new WorkspaceError(
-        503,
-        'Invitation email is unavailable. Configure SMTP and the Studio origin first.',
-      );
-    if (!['owner', 'manager', 'editor', 'portfolio-editor'].includes(role))
-      throw new WorkspaceError(422, 'Choose a valid account role.');
-    if (role === 'editor') {
-      const data = await getData();
-      if (
-        !memberId ||
-        !data.data.settings.team.some(
-          (member) => member.id === memberId && member.role === 'Editor',
-        )
-      )
-        throw new WorkspaceError(
-          422,
-          'Choose a saved Studio team member for Editor access.',
-        );
-    }
-    if (await users.findOne({ emailNormalized: email }))
-      throw new WorkspaceError(
-        409,
-        'An account already exists for this email. Change its role or status from Team & Access.',
-      );
-    await workspaceInvitations.updateMany(
-      { email, status: 'pending' },
-      { $set: { status: 'revoked' } },
-    );
-    const token = randomBytes(32).toString('base64url');
-    const id = randomUUID();
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await workspaceInvitations.insertOne({
-      _id: id,
-      tokenHash: createHash('sha256').update(token).digest('hex'),
-      email,
-      name,
-      role: role as 'owner' | 'manager' | 'editor' | 'portfolio-editor',
-      ...(memberId && { memberId }),
-      invitedBy: actor,
-      createdAt: new Date(),
-      expiresAt,
-      status: 'pending',
+  const manageInvites: RequestHandler = async (req, res, next) => {
+    const actor = res.locals.workspaceActor;
+    const account = await users.findOne({
+      _id: actor.email,
+      revision: res.locals.accountRevision,
+      status: { $nin: ['suspended', 'deactivated'] },
     });
-    const link = new URL('/studio/invitations/accept', access.studioOrigin);
-    link.hash = `token=${token}`;
-    try {
-      await access.mail.send(
-        email,
-        'Invitation to Shree Capture Studio',
-        `Hello ${name},\n\nYou have been invited to Shree Capture with the ${role} role. Set your password using this single-use link (expires in 7 days):\n\n${link.href}`,
-      );
-    } catch {
-      await workspaceInvitations.updateOne(
-        { _id: id, status: 'pending' },
-        { $set: { status: 'revoked' } },
-      );
-      throw new WorkspaceError(
-        503,
-        'The invitation could not be emailed. Check the email service and try again.',
-      );
+    if (!account || !['owner', 'manager'].includes(account.role)) {
+      res.sendStatus(403);
+      return;
     }
-    await audit('invitation.create', actor, email);
-    return {
-      id,
-      email,
-      name,
-      role,
-      createdAt: new Date(),
-      expiresAt,
-      status: 'pending' as const,
-    };
-  }
-
+    if (
+      req.method !== 'GET' &&
+      !(await withinLimit(collections.limits, 'invite:' + actor.email, 20))
+    ) {
+      res.sendStatus(429);
+      return;
+    }
+    res.locals.canInviteAdmins =
+      account.role === 'owner' || account.inviteAdmins === true;
+    next();
+  };
+  router.get('/my-shoots', async (_req, res) => {
+    const actor = res.locals.workspaceActor;
+    if (actor.role !== 'editor') {
+      res.sendStatus(403);
+      return;
+    }
+    if (!actor.memberId) {
+      res.json([]);
+      return;
+    }
+    const rows = await collections.workAssignments
+      .find(
+        {
+          memberId: actor.memberId,
+          'scope.kind': { $ne: 'editing' },
+          status: { $in: ['Confirmed', 'In progress', 'Submitted'] },
+        },
+        {
+          projection: {
+            _id: 0,
+            project: 1,
+            role: 1,
+            'intervals.eventId': 1,
+            'intervals.name': 1,
+            'intervals.venue': 1,
+            'intervals.start': 1,
+            'intervals.end': 1,
+            'intervals.report': 1,
+            'intervals.allDay': 1,
+            status: 1,
+          },
+        },
+      )
+      .toArray();
+    res.json(rows);
+  });
   async function ownerChange(
     target: string,
     actor: string,
-    update: Record<string, unknown>,
+    patch: Record<string, unknown>,
     action: string,
   ) {
     try {
       await client.withSession((session) =>
         session.withTransaction(
           async () => {
+            const update = { ...patch };
             await workspaceAccessLocks.updateOne(
-              { _id: 'owner-team-admin' },
+              { _id: 'owner-bootstrap' },
               { $inc: { revision: 1 } },
               { upsert: true, session },
             );
+            if (
+              !(await users.findOne(
+                {
+                  _id: actor,
+                  role: 'owner',
+                  status: { $nin: ['suspended', 'deactivated'] },
+                },
+                { session },
+              ))
+            )
+              throw new WorkspaceError(403, 'Owner access required.');
             const current = await users.findOne(
               { emailNormalized: target },
               { session },
             );
             if (!current)
               throw new WorkspaceError(404, 'Team account not found.');
-            if (update.role === 'editor' || update.memberId !== undefined) {
+            const unlink = update.memberId === null;
+            if (unlink) delete update.memberId;
+            if (
+              update.memberId !== undefined ||
+              (update.role === 'editor' && !update.teamAccess)
+            ) {
               const memberId =
                 typeof update.memberId === 'string'
                   ? update.memberId
@@ -272,7 +300,9 @@ export function workspaceRecords(
                 !memberId ||
                 !workspace.data.settings.team.some(
                   (member) =>
-                    member.id === memberId && member.role === 'Editor',
+                    member.id === memberId &&
+                    !member.inactive &&
+                    (update.teamAccess === true || member.role === 'Editor'),
                 )
               )
                 throw new WorkspaceError(
@@ -284,10 +314,14 @@ export function workspaceRecords(
             if (
               current.role === 'owner' &&
               ((update.role !== undefined && update.role !== 'owner') ||
-                update.status === 'suspended')
+                update.status === 'suspended' ||
+                update.status === 'deactivated')
             ) {
               const activeOwners = await users.countDocuments(
-                { role: 'owner', status: { $ne: 'suspended' } },
+                {
+                  role: 'owner',
+                  status: { $nin: ['suspended', 'deactivated'] },
+                },
                 { session },
               );
               if (activeOwners <= 1)
@@ -298,9 +332,31 @@ export function workspaceRecords(
             }
             await users.updateOne(
               { _id: current._id, revision: current.revision },
-              { $set: update, $inc: { revision: 1 } },
+              {
+                $set: update,
+                ...(unlink ? { $unset: { memberId: '' as const } } : {}),
+                $inc: { revision: 1 },
+              },
               { session },
             );
+            if (
+              update.status === 'suspended' ||
+              update.status === 'deactivated' ||
+              (update.role &&
+                !(update.role === 'manager' && update.inviteAdmins === true))
+            ) {
+              await workspaceInvitations.updateMany(
+                {
+                  invitedBy: current._id,
+                  status: 'pending',
+                  ...(update.role === 'manager'
+                    ? { role: 'manager' as const }
+                    : {}),
+                },
+                { $set: { status: 'revoked' } },
+                { session },
+              );
+            }
             await workspaceSessions.deleteMany(
               { email: current._id },
               { session },
@@ -321,6 +377,12 @@ export function workspaceRecords(
             writeConcern: { w: 'majority' },
           },
         ),
+      );
+      recheckAccount(target);
+      void securityNotice(
+        access.mail,
+        target,
+        'Account security settings changed',
       );
     } catch (error) {
       await workspaceAudit
@@ -347,6 +409,26 @@ export function workspaceRecords(
         409,
         'Open Editing & Delivery to review this output.',
       );
+    const requested = body.command;
+    const module = {
+      client: 'clients',
+      lead: 'enquiries',
+      quote: 'estimates',
+      booking: 'bookings',
+      shoot: 'calendar',
+      payment: 'finance',
+      expense: 'finance',
+      bill: 'finance',
+      settings: 'settings',
+    }[requested.type.split('.')[0]];
+    if (
+      !module ||
+      !hasPermission(actor.role, module + '.write') ||
+      (requested.type === 'payment.record' &&
+        requested.kind !== 'Payment' &&
+        actor.role !== 'owner')
+    )
+      throw new WorkspaceError(403, 'This action requires additional access.');
     const before = await getData();
     const digest = createHash('sha256')
       .update(JSON.stringify(body.command))
@@ -386,7 +468,6 @@ export function workspaceRecords(
         throw new WorkspaceError(409, 'Manage the roster in Team Members.');
       Object.assign(body.command.settings, { team: roster });
     }
-    const requested = body.command;
     if (requested.type === 'payment.record' && requested.kind !== 'Payment')
       throw new WorkspaceError(
         403,
@@ -411,19 +492,34 @@ export function workspaceRecords(
         throw new WorkspaceError(422, 'Add crew using Work Assignments.');
     }
     let command = requested;
-    if (requested.type === 'quote.save' && !requested.id && !requested.version.paymentTerms) {
+    if (
+      requested.type === 'quote.save' &&
+      !requested.id &&
+      !requested.version.paymentTerms
+    ) {
       const { approvedPaymentTerms } = await estimateDefaults(collections);
       if (approvedPaymentTerms) {
         command = {
           ...requested,
           version: {
             ...requested.version,
-            paymentTerms: approvedPaymentTerms.map((term) => ({ ...term, mode: 'percentage' })),
+            paymentTerms: approvedPaymentTerms.map((term) => ({
+              ...term,
+              mode: 'percentage',
+            })),
           },
         };
       }
     }
-    if (['quote.issue', 'quote.accept', 'bill.issue', 'payment.record', 'expense.pay'].includes(command.type))
+    if (
+      [
+        'quote.issue',
+        'quote.accept',
+        'bill.issue',
+        'payment.record',
+        'expense.pay',
+      ].includes(command.type)
+    )
       await prepareDocumentSequences(collections, before.data);
     const { data, result } = applyCommand(before.data, command, actor);
     // Only the new document receives today's defaults. Reprints reuse the stored snapshot.
@@ -491,9 +587,11 @@ export function workspaceRecords(
               .find((q) => q.id === operation.id)
               ?.versions.at(-1)?.events ?? [],
           ) > 0);
-      const recording = operation.type === 'quote.accept' && operation.recordOnly;
+      const recording =
+        operation.type === 'quote.accept' && operation.recordOnly;
       const converting =
-        operation.type === 'quote.accept' && !recording &&
+        operation.type === 'quote.accept' &&
+        !recording &&
         !before.data.quotes.find((q) => q.id === operation.id)?.bookingId;
       if (
         converting ||
@@ -521,43 +619,110 @@ export function workspaceRecords(
                   'Choose a standalone editing job.',
                 );
             }
-            if (operation.type === 'quote.accept' && (recording || converting)) {
-              const booking = data.bookings.find(row => row.id === result.id);
-              const quote = data.quotes.find(row => row.id === operation.id)!;
-              if (converting && booking && before.data.quotes.find(row => row.id === quote.id)?.accepted === operation.version) {
-                const due = booking.milestones.reduce((sum, row) =>
-                  sum + (row.paymentTrigger === 'booking' || row.paymentTrigger === 'acceptance' ? toPaise(row.amount) : 0), 0);
+            if (
+              operation.type === 'quote.accept' &&
+              (recording || converting)
+            ) {
+              const booking = data.bookings.find((row) => row.id === result.id);
+              const quote = data.quotes.find((row) => row.id === operation.id)!;
+              if (
+                converting &&
+                booking &&
+                before.data.quotes.find((row) => row.id === quote.id)
+                  ?.accepted === operation.version
+              ) {
+                const due = booking.milestones.reduce(
+                  (sum, row) =>
+                    sum +
+                    (row.paymentTrigger === 'booking' ||
+                    row.paymentTrigger === 'acceptance'
+                      ? toPaise(row.amount)
+                      : 0),
+                  0,
+                );
                 let applied = 0;
-                for (const paymentId of new Set(operation.advancePayments ?? [])) {
+                for (const paymentId of new Set(
+                  operation.advancePayments ?? [],
+                )) {
                   const ledger = report(data, []);
-                  const receipt = ledger.payments.find(p => p.id === paymentId && p.client === booking.clientId && p.available > 0);
-                  if (!receipt) throw new WorkspaceError(422, 'One of the selected payments has no available credit.');
-                  const project = ledger.projects.find(p => p.id === booking.id)!;
+                  const receipt = ledger.payments.find(
+                    (p) =>
+                      p.id === paymentId &&
+                      p.client === booking.clientId &&
+                      p.available > 0,
+                  );
+                  if (!receipt)
+                    throw new WorkspaceError(
+                      422,
+                      'One of the selected payments has no available credit.',
+                    );
+                  const project = ledger.projects.find(
+                    (p) => p.id === booking.id,
+                  )!;
                   const splits = allocateInOrder(project, receipt.available);
                   if (!splits.length) break;
-                  post(data, [], { requestId: body.requestId, revision: before.revision, client: booking.clientId,
-                    operation: {type:'allocate', payment: receipt.id, splits} }, actor.email, actor.role === 'owner');
-                  applied += splits.reduce((sum,line)=>sum+line.paise,0);
+                  post(
+                    data,
+                    [],
+                    {
+                      requestId: body.requestId,
+                      revision: before.revision,
+                      client: booking.clientId,
+                      operation: {
+                        type: 'allocate',
+                        payment: receipt.id,
+                        splits,
+                      },
+                    },
+                    actor.email,
+                    actor.role === 'owner',
+                  );
+                  applied += splits.reduce((sum, line) => sum + line.paise, 0);
                 }
-                const order = data.documents.find(document => document.id === booking.orderId)!;
+                const order = data.documents.find(
+                  (document) => document.id === booking.orderId,
+                )!;
                 order.received = applied / 100;
-                order.rows = booking.milestones.map(row => ({
-                  label: row.label, agreed: row.amount,
+                order.rows = booking.milestones.map((row) => ({
+                  label: row.label,
+                  agreed: row.amount,
                   value: onMilestone(data, booking.id, row.id),
                 }));
-                if (applied < due && (actor.role !== 'owner' || !operation.advanceException))
-                  throw new WorkspaceError(422, 'Apply the expected advance or record an Owner exception for the shortfall.');
+                if (
+                  applied < due &&
+                  (actor.role !== 'owner' || !operation.advanceException)
+                )
+                  throw new WorkspaceError(
+                    422,
+                    'Apply the expected advance or record an Owner exception for the shortfall.',
+                  );
                 if (applied < due)
-                  booking.activity.push('Advance shortfall approved by ' + actor.email + ' · ' + operation.advanceException);
+                  booking.activity.push(
+                    'Advance shortfall approved by ' +
+                      actor.email +
+                      ' · ' +
+                      operation.advanceException,
+                  );
               }
-              await workspaceAudit.insertOne({
-                actor: actor.email, category: 'business', operationId: body.requestId,
-                action: recording ? 'quote.acceptanceRecorded' : 'quote.bookingConfirmed',
-                projectId: booking?.id, target: operation.id, timestamp: new Date(), result: 'success',
-              }, {session});
+              await workspaceAudit.insertOne(
+                {
+                  actor: actor.email,
+                  category: 'business',
+                  operationId: body.requestId,
+                  action: recording
+                    ? 'quote.acceptanceRecorded'
+                    : 'quote.bookingConfirmed',
+                  projectId: booking?.id,
+                  target: operation.id,
+                  timestamp: new Date(),
+                  result: 'success',
+                },
+                { session },
+              );
             }
             const updated = await write(session);
-            if (updated) await claimNewDocuments(collections, session, before.data, data);
+            if (updated)
+              await claimNewDocuments(collections, session, before.data, data);
             if (updated && (savedCrew || converting)) {
               const booking = converting
                 ? data.bookings.find((b) => b.id === result.id)
@@ -637,8 +802,12 @@ export function workspaceRecords(
                       ? operation.bookingId
                       : operation.id,
                   action: operation.type,
-                  documentNumber: data.documents.find((doc) => doc.id === result.id)?.number ??
-                    (operation.type === 'expense.pay' ? data.documents.at(-1)?.number : undefined),
+                  documentNumber:
+                    data.documents.find((doc) => doc.id === result.id)
+                      ?.number ??
+                    (operation.type === 'expense.pay'
+                      ? data.documents.at(-1)?.number
+                      : undefined),
                   target: result.id,
                   timestamp: new Date(),
                   result: 'success',
@@ -704,17 +873,99 @@ export function workspaceRecords(
     };
   }
 
-  router.get('/reports', onlyOwner, async (_req, res) => {
-    res
-      .set('Cache-Control', 'no-store')
-      .json(await readReport(collections, client, true));
+  router.get('/reports', onlyOwner, async (req, res) => {
+    const project = req.query.project;
+    if (
+      project !== undefined &&
+      (typeof project !== 'string' || !project || project.length > 160)
+    )
+      return res.sendStatus(400);
+    const filters =
+      req.query.view === 'summary'
+        ? z
+            .object({
+              kind: z
+                .enum(['Combined', 'Photography', 'Editing'])
+                .default('Combined'),
+              start: z.union([z.iso.date(), z.literal('')]).default(''),
+              end: z.union([z.iso.date(), z.literal('')]).default(''),
+              period: z.enum(['month', 'year']).default('month'),
+            })
+            .safeParse(req.query)
+        : undefined;
+    if (filters && (!filters.success || project !== undefined))
+      return res.sendStatus(400);
+    const report = await readReport(collections, client, true);
+    if (filters?.success && 'projects' in report) {
+      const { kind, start, end, period } = filters.data;
+      const summary = summarizeReport(
+        report,
+        kind,
+        start,
+        end,
+        period === 'year',
+      );
+      res
+        .set('Cache-Control', 'no-store')
+        .json({ report, summary, kind, start, end });
+      return;
+    }
+    if (project && 'projects' in report) {
+      const projects = report.projects.filter((p) => p.id === project);
+      if (!projects.length) return res.sendStatus(404);
+      res.set('Cache-Control', 'no-store').json({
+        projects,
+        costs: report.costs.filter((r) => r.project === project),
+        expenses: report.expenses.filter((r) => r.project === project),
+        cash: report.cash.filter((r) => r.project === project),
+      });
+      return;
+    }
+    if (req.query.view === 'overview' && 'projects' in report) {
+      res.set('Cache-Control', 'no-store').json(financialOverview(report));
+      return;
+    }
+    res.set('Cache-Control', 'no-store').json(report);
   });
-  router.get('/dashboard', async (_req, res) => {
+  router.get('/dashboard', async (req, res) => {
     const role = res.locals.workspaceActor.role;
     if (role !== 'owner' && role !== 'manager') return res.sendStatus(403);
-    res
-      .set('Cache-Control', 'no-store')
-      .json(await readReport(collections, client, false));
+    res.set('Cache-Control', 'no-store');
+    const page = z.coerce.number().int().min(1).max(100000);
+    const parsed = z
+      .object({
+        deadlines: page.default(1),
+        members: page.default(1),
+        backlog: page.optional(),
+        work: page.optional(),
+      })
+      .safeParse(req.query);
+    if (!parsed.success) return res.sendStatus(400);
+    const report = await readReport(collections, client, false);
+    if (req.query.view !== 'summary' || !('deadlines' in report)) {
+      res.json(report);
+      return;
+    }
+    const pages = parsed.data;
+    const slice = <T>(rows: T[], n?: number) =>
+      n ? rows.slice((n - 1) * 25, n * 25) : [];
+    res.json({
+      ...report,
+      deadlines: slice(report.deadlines, pages.deadlines),
+      members: slice(report.members, pages.members),
+      backlog: slice(report.backlog, pages.backlog),
+      work: slice(report.work, pages.work),
+      counts: {
+        deadlines: report.deadlines.length,
+        members: report.members.length,
+        backlog: report.backlog.length,
+        work: report.work.length,
+        overdue: report.overdue,
+        hold: report.backlog.filter((j) => j.stage === 'On hold').length,
+        review: report.backlog.filter((j) => /review/i.test(j.stage)).length,
+        today: report.work.filter((w) => w.today).length,
+      },
+    });
   });
   router.get('/business-activity', onlyOwner, async (req, res) => {
     const query = z
@@ -780,17 +1031,25 @@ export function workspaceRecords(
     '/members',
     memberRoutes(collections, client, verifyCurrentPassword),
   );
+  router.use('/operations', operationsRoutes(collections));
+  router.use('/sales', salesRoutes(collections));
+  router.use('/clients', clientRoutes(collections, client));
   router.get('/records', async (_req, res) => {
+    const actor = res.locals.workspaceActor as Identity;
+    if (actor.role === 'editor') {
+      const row = await workspaceData.findOne(
+        { _id: 'studio' },
+        { projection: { _id: 0, revision: 1 } },
+      );
+      res.json({ revision: row?.revision ?? 0, data: blankWorkspace() });
+      return;
+    }
+    requireWorkspaceRead(actor);
     const { data, revision } = await getData();
-    res.json({
-      revision,
-      data:
-        res.locals.workspaceActor.role === 'editor'
-          ? blankWorkspace()
-          : viewFor(data, res.locals.workspaceActor as Identity),
-    });
+    res.json({ revision, data: viewFor(data, actor) });
   });
   router.post('/commands', async (req, res) => {
+    requireWorkspaceRead(res.locals.workspaceActor);
     const body = commandRequest.safeParse(req.body);
     if (!body.success) {
       const issue = body.error.issues[0];
@@ -799,24 +1058,54 @@ export function workspaceRecords(
       });
       return;
     }
-    res.json(
-      await commit(
-        workspaceData,
-        body.data,
+    if (collections.pilotWriter) {
+      const result = await collections.pilotWriter.command(
+        { ...body.data, epoch: collections.pilotWriter.epoch },
         res.locals.workspaceActor as Identity,
-      ),
+      );
+      res.json({ revision: result.revision, result: result.result });
+      return;
+    }
+    const saved = await commit(
+      workspaceData,
+      body.data,
+      res.locals.workspaceActor as Identity,
     );
+    if (
+      (body.data.command.type === 'client.create' ||
+        /^(lead|quote|booking|delivery|payment|bill|shoot|settings|expense)\./.test(
+          body.data.command.type,
+        )) &&
+      req.query.response === 'receipt'
+    ) {
+      res.json({
+        revision: saved.revision,
+        result: { id: saved.result.id, clientId: saved.result.clientId },
+      });
+      return;
+    }
+    res.json(saved);
   });
   router.get('/document-register', canReadDocuments, async (req, res) => {
-    const params = z.object({
-      q: z.string().max(160).default(''),
-      page: z.coerce.number().int().min(1).max(1000000).default(1),
-    }).safeParse(req.query);
-    if (!params.success) throw new WorkspaceError(422, 'Check the search and page.');
+    const params = z
+      .object({
+        q: z.string().max(160).default(''),
+        page: z.coerce.number().int().min(1).max(1000000).default(1),
+      })
+      .safeParse(req.query);
+    if (!params.success)
+      throw new WorkspaceError(422, 'Check the search and page.');
     const includeTeam = res.locals.workspaceActor.role === 'owner';
     const result = await client.withSession((session) =>
       session.withTransaction(
-        () => documentRegister(collections, session, includeTeam, params.data.q, params.data.page),
+        () =>
+          documentRegister(
+            collections,
+            session,
+            includeTeam,
+            params.data.q,
+            params.data.page,
+          ),
         { readConcern: { level: 'snapshot' } },
       ),
     );
@@ -824,13 +1113,87 @@ export function workspaceRecords(
   });
   router.get('/document-number-audit', onlyOwner, async (_req, res) => {
     const result = await client.withSession((session) =>
-      session.withTransaction(() => auditDocumentNumbers(collections, session), {
-        readConcern: { level: 'snapshot' },
-      }),
+      session.withTransaction(
+        () => auditDocumentNumbers(collections, session),
+        {
+          readConcern: { level: 'snapshot' },
+        },
+      ),
     );
     res.json(result);
   });
   router.get('/documents/:id', canReadDocuments, async (req, res) => {
+    if (req.query.view === 'preview') {
+      const id = req.params.id;
+      const fields =
+        'issuedOn receiptType projectReference separateBookingConfirmation paymentSchedule id number templateVersion crewLayout kind financial jobId due balance advance subtotal client.name client.address client.id client.phone client.couple studio.name studio.address studio.email studio.contacts date events deliverables total received transaction rows note standard terms validUntil estimateId bookingId';
+      const row = await workspaceData
+        .aggregate<{
+          revision: number;
+          selected: StudioData['documents'];
+          links: Pick<
+            StudioData['documents'][number],
+            'id' | 'number' | 'kind' | 'bookingId' | 'estimateId'
+          >[];
+          finance: { type: string; doc: string }[];
+        }>([
+          { $match: { _id: 'studio', 'data.documents.id': id } },
+          {
+            $project: {
+              revision: 1,
+              selected: {
+                $filter: {
+                  input: '$data.documents',
+                  as: 'doc',
+                  cond: { $eq: ['$$doc.id', { $literal: id }] },
+                },
+              },
+              links: '$data.documents',
+              finance: {
+                $filter: {
+                  input: { $ifNull: ['$data.finance', []] },
+                  as: 'e',
+                  cond: {
+                    $and: [
+                      { $eq: ['$$e.doc', { $literal: id }] },
+                      { $eq: ['$$e.type', 'void'] },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          {
+            $project: {
+              revision: 1,
+              ...Object.fromEntries(
+                fields.split(' ').map((k) => ['selected.' + k, 1]),
+              ),
+              'links.id': 1,
+              'links.kind': 1,
+              'links.number': 1,
+              'links.estimateId': 1,
+              'links.bookingId': 1,
+              'finance.type': 1,
+              'finance.doc': 1,
+            },
+          },
+        ])
+        .next();
+      const d = row?.selected[0];
+      if (!row || !d) throw new WorkspaceError(404, 'Document not found.');
+      const linked = row.links.filter(
+        (x) =>
+          x.id !== id &&
+          ((d.bookingId && d.bookingId === x.bookingId) ||
+            (d.estimateId && d.estimateId === x.estimateId)),
+      );
+      res.set('Cache-Control', 'no-store').json({
+        revision: row.revision,
+        data: { documents: [d, ...linked], finance: row.finance },
+      });
+      return;
+    }
     const { data } = await getData();
     const document = data.documents.find((d) => d.id === req.params.id);
     if (!document) {
@@ -838,14 +1201,21 @@ export function workspaceRecords(
       return;
     }
     const audit = !document.issuedOn
-      ? await collections.workspaceAudit.findOne({
-          target: document.id, action: { $in: ['quote.issue', 'bill.issue', 'payment.record'] },
-        }, { projection: { timestamp: 1 } })
+      ? await collections.workspaceAudit.findOne(
+          {
+            target: document.id,
+            action: { $in: ['quote.issue', 'bill.issue', 'payment.record'] },
+          },
+          { projection: { timestamp: 1 } },
+        )
       : null;
-    const pdfFilename = workspaceDocumentFilename(document, audit?.timestamp && documentDay(audit.timestamp));
+    const pdfFilename = workspaceDocumentFilename(
+      document,
+      audit?.timestamp && documentDay(audit.timestamp),
+    );
     res.json({ ...document, pdfFilename });
   });
-  router.get('/team/members', onlyOwner, async (_req, res) => {
+  async function memberRows() {
     const members = await users
       .find(
         {},
@@ -855,6 +1225,9 @@ export function workspaceRecords(
             name: 1,
             role: 1,
             status: 1,
+            lastLogin: 1,
+            inviteAdmins: 1,
+            emailNormalized: 1,
             createdAt: 1,
             memberId: 1,
           },
@@ -862,15 +1235,13 @@ export function workspaceRecords(
       )
       .sort({ createdAt: 1 })
       .toArray();
-    res.json(
-      members.map(({ _id, ...member }) => ({
-        email: _id,
-        ...member,
-        status: member.status ?? 'active',
-      })),
-    );
-  });
-  router.get('/team/invitations', onlyOwner, async (_req, res) => {
+    return members.map(({ _id, ...member }) => ({
+      email: member.emailNormalized ?? _id,
+      ...member,
+      status: member.status ?? 'active',
+    }));
+  }
+  async function invitationRows(actor: Identity) {
     const now = new Date();
     await workspaceInvitations.updateMany(
       { status: 'pending', expiresAt: { $lte: now } },
@@ -878,15 +1249,94 @@ export function workspaceRecords(
     );
     const invitations = await workspaceInvitations
       .find(
-        {},
         {
-          projection: { tokenHash: 0 },
+          status: { $in: ['expired', 'pending'] },
+          ...(actor.role === 'owner' ? {} : { invitedBy: actor.email }),
+        },
+        {
+          projection: {
+            _id: 1,
+            name: 1,
+            email: 1,
+            role: 1,
+            status: 1,
+            memberId: 1,
+            delivery: 1,
+            createdAt: 1,
+            expiresAt: 1,
+          },
         },
       )
       .sort({ createdAt: -1 })
-      .limit(250)
       .toArray();
-    res.json(invitations);
+    return invitations;
+  }
+
+  router.get('/team/members', onlyOwner, async (_req, res) => {
+    res.json(await memberRows());
+  });
+  router.get('/team/invitations', manageInvites, async (_req, res) => {
+    res.json(await invitationRows(res.locals.workspaceActor));
+  });
+  router.get('/team/roster', onlyOwner, async (_req, res) => {
+    const row = await workspaceData.findOne(
+      { _id: 'studio' },
+      {
+        projection: {
+          'data.settings.team.id': 1,
+          'data.settings.team.name': 1,
+          'data.settings.team.inactive': 1,
+        },
+      },
+    );
+    res
+      .set('Cache-Control', 'no-store')
+      .json(
+        (row?.data.settings.team ?? [])
+          .filter((m) => !m.inactive)
+          .map(({ id, name }) => ({ id, name })),
+      );
+  });
+  router.get('/team/directory', manageInvites, async (req, res) => {
+    const query = z
+      .object({
+        page: z.coerce.number().int().min(1).max(100000).default(1),
+        q: z.string().max(200).default(''),
+        role: z.string().max(30).optional(),
+        status: z.string().max(30).optional(),
+      })
+      .safeParse(req.query);
+    if (!query.success) return res.sendStatus(400);
+    const actor = res.locals.workspaceActor;
+    const [members, links] = await Promise.all([
+      actor.role === 'owner' ? memberRows() : [],
+      invitationRows(actor),
+    ]);
+    const seen = new Set(members.map((m) => m.email));
+    const invites = links
+      .filter((link) => {
+        if (seen.has(link.email)) return false;
+        seen.add(link.email);
+        return true;
+      })
+      .map((link) => ({
+        ...link,
+        status: link.status === 'pending' ? 'invited' : 'expired',
+      }));
+    const { page, q, role, status } = query.data;
+    const items = [...members, ...invites].filter(
+      (m) =>
+        (!role || role === m.role) &&
+        (!status || status === m.status) &&
+        (m.email + ' ' + (m.name || ''))
+          .toLowerCase()
+          .includes(q.trim().toLowerCase()),
+    );
+    res.set('Cache-Control', 'no-store').json({
+      items: items.slice((page - 1) * 25, page * 25),
+      total: items.length,
+      inviteAdmins: res.locals.canInviteAdmins,
+    });
   });
   router.get('/team/sessions', onlyOwner, async (_req, res) => {
     const sessions = await workspaceSessions
@@ -936,56 +1386,160 @@ export function workspaceRecords(
       .toArray();
     res.json(events);
   });
-  router.post('/team/invitations', onlyOwner, async (req, res) => {
-    const actor = String(res.locals.workspaceActor.email);
-    await verifyCurrentPassword(actor, req.body?.currentPassword);
-    const email =
-      typeof req.body?.email === 'string' ? normalizeEmail(req.body.email) : '';
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (!isValidEmail(email) || !name || name.length > 120)
+
+  router.get('/team/delegation', manageInvites, (_req, res) => {
+    res.json({ inviteAdmins: res.locals.canInviteAdmins });
+  });
+  router.post('/team/invitations', manageInvites, async (req, res) => {
+    const actor = res.locals.workspaceActor.email;
+    const parsed = z
+      .object({
+        email: z.string().trim().max(254),
+        role: z.enum(['manager', 'editor', 'portfolio-editor']),
+        name: z.string().max(120).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success)
       throw new WorkspaceError(
         422,
-        'Enter a valid email address and member name.',
+        'Choose Admin or Team Member and enter a valid email.',
       );
-    const item = await invite(
-      email,
-      name,
-      String(req.body?.role ?? ''),
-      typeof req.body?.memberId === 'string' ? req.body.memberId : undefined,
+    if (parsed.data.role === 'portfolio-editor')
+      await verifyCurrentPassword(actor, req.body.currentPassword);
+    const result = await issueInvitation(collections, client, access, {
+      ...parsed.data,
       actor,
-    );
-    res.status(201).json(item);
+      revision: res.locals.accountRevision,
+    });
+    res.status(201).json(result);
   });
-  router.post('/team/invitations/:id/resend', onlyOwner, async (req, res) => {
-    const actor = String(res.locals.workspaceActor.email);
-    await verifyCurrentPassword(actor, req.body?.currentPassword);
-    const old = await workspaceInvitations.findOne({ _id: req.params.id });
-    if (!old || old.status === 'accepted')
-      throw new WorkspaceError(
-        409,
-        'This invitation can no longer be resent. Create a new invitation instead.',
+  router.post(
+    '/team/invitations/:id/resend',
+    manageInvites,
+    async (req, res) => {
+      const actor = res.locals.workspaceActor.email;
+      const old = await workspaceInvitations.findOne({ _id: req.params.id });
+      if (
+        !old ||
+        old.bootstrap ||
+        old.role === 'owner' ||
+        (res.locals.workspaceActor.role !== 'owner' && old.invitedBy !== actor)
+      )
+        throw new WorkspaceError(403, 'Cannot resend this invitation.');
+      const result = await issueInvitation(collections, client, access, {
+        actor,
+        email: old.email,
+        name: old.name,
+        role: old.role,
+        memberId: old.memberId,
+        resend: old._id,
+        revision: res.locals.accountRevision,
+      });
+      res.status(201).json(result);
+    },
+  );
+  router.post(
+    '/team/invitations/:id/revoke',
+    manageInvites,
+    async (req, res) => {
+      const actor = res.locals.workspaceActor.email;
+      await verifyCurrentPassword(actor, req.body?.currentPassword);
+      const old = await workspaceInvitations.findOneAndUpdate(
+        {
+          _id: req.params.id,
+          status: 'pending',
+          ...(res.locals.workspaceActor.role === 'owner'
+            ? {}
+            : {
+                invitedBy: actor,
+                role: {
+                  $in: res.locals.canInviteAdmins
+                    ? ['manager', 'editor']
+                    : ['editor'],
+                },
+              }),
+        },
+        { $set: { status: 'revoked' } },
       );
-    const item = await invite(
-      old.email,
-      old.name,
-      old.role,
-      old.memberId,
-      actor,
-    );
-    await audit('invitation.resend', actor, old.email);
-    res.status(201).json(item);
-  });
-  router.post('/team/invitations/:id/revoke', onlyOwner, async (req, res) => {
-    const actor = String(res.locals.workspaceActor.email);
+      if (!old) throw new WorkspaceError(409, 'No pending invitation.');
+      await audit('invitation.revoke', actor, old.email);
+      res.status(204).end();
+    },
+  );
+  router.post('/team/members/:email/revoke', onlyOwner, async (req, res) => {
+    const actor = res.locals.workspaceActor.email;
     await verifyCurrentPassword(actor, req.body?.currentPassword);
-    const invitation = await workspaceInvitations.findOneAndUpdate(
-      { _id: req.params.id, status: 'pending' },
-      { $set: { status: 'revoked' } },
-      { returnDocument: 'before' },
+    await ownerChange(
+      normalizeEmail(String(req.params.email)),
+      actor,
+      { sessionsRevokedAt: new Date() },
+      'session.revoke-all',
     );
-    if (!invitation)
-      throw new WorkspaceError(409, 'This invitation is no longer pending.');
-    await audit('invitation.revoke', actor, invitation.email);
+    res.status(204).end();
+  });
+  router.post('/team/transfer', onlyOwner, async (req, res) => {
+    const actor = String(res.locals.workspaceActor.email);
+    const owner = await verifyCurrentPassword(actor, req.body?.currentPassword);
+    const target = normalizeEmail(String(req.body?.email ?? ''));
+    await client.withSession((session) =>
+      session.withTransaction(async () => {
+        await workspaceAccessLocks.updateOne(
+          { _id: 'owner-bootstrap' },
+          { $inc: { revision: 1 } },
+          { session, upsert: true },
+        );
+        const next = await users.findOne(
+          { emailNormalized: target, role: 'manager', status: 'active' },
+          { session },
+        );
+        if (
+          !next ||
+          owner.role !== 'owner' ||
+          !(
+            await users.updateOne(
+              { _id: actor, role: 'owner', revision: owner.revision },
+              {
+                $set: { role: 'manager', inviteAdmins: false },
+                $inc: { revision: 1 },
+              },
+              { session },
+            )
+          ).modifiedCount
+        )
+          throw new WorkspaceError(409, 'Choose an active Admin.');
+        await users.updateOne(
+          { _id: next._id },
+          {
+            $set: { role: 'owner', inviteAdmins: false },
+            $inc: { revision: 1 },
+          },
+          { session },
+        );
+        await workspaceInvitations.updateMany(
+          { invitedBy: actor, status: 'pending', role: { $ne: 'editor' } },
+          { $set: { status: 'revoked' } },
+          { session },
+        );
+        await workspaceSessions.deleteMany(
+          { email: { $in: [actor, next._id] } },
+          { session },
+        );
+        await workspaceAudit.insertOne(
+          {
+            actor,
+            target,
+            action: 'ownership.transfer',
+            timestamp: new Date(),
+            result: 'success',
+          },
+          { session },
+        );
+      }),
+    );
+    recheckAccount(target);
+    recheckAccount(owner.emailNormalized);
+    for (const email of [target, owner.emailNormalized])
+      void securityNotice(access.mail, email, 'Studio ownership changed');
     res.status(204).end();
   });
   router.patch('/team/members/:email/role', onlyOwner, async (req, res) => {
@@ -1010,16 +1564,23 @@ export function workspaceRecords(
     const requestedRole = req.body?.role;
     const role =
       typeof requestedRole === 'string' ? requestedRole : current.role;
-    if (!['owner', 'manager', 'editor', 'portfolio-editor'].includes(role))
+    if (
+      role === 'owner' ||
+      !['manager', 'editor', 'portfolio-editor'].includes(role)
+    )
       throw new WorkspaceError(422, 'Choose a valid role.');
     await ownerChange(
       target,
       actor,
       {
         role,
-        ...(typeof req.body?.memberId === 'string' && {
-          memberId: req.body.memberId,
-        }),
+        teamAccess: role === 'editor',
+        inviteAdmins: role === 'manager' && req.body?.inviteAdmins === true,
+        ...(role === 'editor' &&
+          (req.body?.memberId === null ||
+            typeof req.body?.memberId === 'string') && {
+            memberId: req.body.memberId,
+          }),
       },
       requestedRole ? 'member.role.change' : 'member.assignment.change',
     );
@@ -1040,13 +1601,21 @@ export function workspaceRecords(
         'You cannot suspend your own account. Ask another Owner to make this change.',
       );
     const status = req.body?.status;
-    if (status !== 'active' && status !== 'suspended')
+    if (
+      status !== 'active' &&
+      status !== 'suspended' &&
+      status !== 'deactivated'
+    )
       throw new WorkspaceError(422, 'Choose active or suspended.');
     await ownerChange(
       target,
       actor,
       { status },
-      status === 'suspended' ? 'member.suspend' : 'member.reactivate',
+      status === 'deactivated'
+        ? 'member.deactivate'
+        : status === 'suspended'
+          ? 'member.suspend'
+          : 'member.reactivate',
     );
     res.status(204).end();
   });
@@ -1062,6 +1631,7 @@ export function workspaceRecords(
     if (!session)
       throw new WorkspaceError(404, 'Session not found or already signed out.');
     await workspaceSessions.deleteOne({ _id: id });
+    recheckAccount(session.email);
     await audit('session.revoke', actor, session.email);
     res.status(204).end();
   });
@@ -1072,6 +1642,7 @@ export function workspaceRecords(
       req.body?.currentPassword,
     );
     await workspaceSessions.deleteMany({ email: account._id });
+    recheckAccount(account._id);
     await audit('session.revoke-all', actor, account._id);
     res.status(204).end();
   });

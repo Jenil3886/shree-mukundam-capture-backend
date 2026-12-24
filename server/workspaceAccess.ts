@@ -1,3 +1,6 @@
+import { serviceLog } from './serviceLog.js';
+import { canInvite } from './permissions.js';
+import { securityNotice } from './invitation.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import {
@@ -15,6 +18,7 @@ import {
 } from './password.js';
 
 export interface WorkspaceAccessOptions {
+  initialAdminEmail?: string;
   adminEmails?: ReadonlySet<string>;
   mail?: {
     verify(): Promise<unknown>;
@@ -35,7 +39,7 @@ const smtpErrorCodes = new Set([
   'ETIMEDOUT',
   'ETLS',
 ]);
-const linkLifetimeMinutes = 20;
+const linkLifetimeMinutes = 30;
 const confirmed = {
   message: 'If the address is eligible, a link will be emailed shortly.',
 };
@@ -56,17 +60,23 @@ const invalidLink = {
 
 export function workspaceAccessRoutes(
   {
+    workspaceData,
     users: accounts,
     workspaceSessions: sessions,
     workspaceAccessLinks: links,
     workspaceAccessLocks: locks,
     workspaceInvitations: invitations,
     workspaceAudit,
+    teamMembers,
     limits,
   }: StudioCollections,
   client: MongoClient,
   studioOrigin: string | undefined,
-  { adminEmails, mail }: WorkspaceAccessOptions,
+  {
+    adminEmails,
+    mail,
+    initialAdminEmail: optionsBootstrap,
+  }: WorkspaceAccessOptions,
   isActive: (
     account: WorkspaceAccount,
     session?: ClientSession,
@@ -76,14 +86,34 @@ export function workspaceAccessRoutes(
     account: WorkspaceAccount,
     transaction: ClientSession,
   ) => Promise<(res: Response, status?: number) => void>,
+  recheckAccount: (email: string) => void,
 ) {
   const router = Router();
 
+  const validInvite = {
+    workspace: 'studio',
+    purpose: 'invite',
+    status: 'pending',
+    $or: [
+      {
+        role: { $in: ['manager', 'editor', 'portfolio-editor'] },
+        bootstrap: { $ne: true },
+      },
+      { role: 'owner', bootstrap: true },
+    ],
+  } as import('mongodb').Filter<import('./database.js').WorkspaceInvitation>;
   router.post('/invite/verify', async (req, res) => {
+    if (!(await withinLimit(limits, 'invite-check:' + req.ip, 40))) {
+      res.status(429).json(rateLimited);
+      return;
+    }
     const token = req.body?.token;
     const invite =
       typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token)
-        ? await invitations.findOne({ tokenHash: digest(token) })
+        ? await invitations.findOne({
+            ...validInvite,
+            tokenHash: digest(token),
+          })
         : null;
     if (
       !invite ||
@@ -109,7 +139,7 @@ export function workspaceAccessRoutes(
     ) {
       res.status(422).json({
         message:
-          'Use matching passwords with at least 8 characters and at most 256 UTF-8 bytes.',
+          'Use matching passwords with at least 15 characters and at most 256 UTF-8 bytes.',
       });
       return;
     }
@@ -130,18 +160,8 @@ export function workspaceAccessRoutes(
       res.status(410).json(invalidLink);
       return;
     }
-    const alreadyAccepted = await invitations.findOne({
-      tokenHash: digest(token),
-      status: 'accepted',
-    });
-    if (alreadyAccepted) {
-      res.json({
-        accepted: true,
-        message: 'This invitation was already accepted. You can sign in.',
-      });
-      return;
-    }
     const invitation = await invitations.findOne({
+      ...validInvite,
       tokenHash: digest(token),
       status: 'pending',
       expiresAt: { $gt: new Date() },
@@ -151,25 +171,75 @@ export function workspaceAccessRoutes(
       return;
     }
     const passwordHash = await hashPassword(password);
-    let respond: ((res: Response, status?: number) => void) | undefined;
+    let accepted: boolean;
     try {
-      respond = await client.withSession((session) =>
+      accepted = await client.withSession((session) =>
         session.withTransaction(
           async () => {
+            await locks.updateOne(
+              { _id: 'owner-bootstrap' },
+              { $inc: { revision: 1 } },
+              { session },
+            );
+            if (invitation.bootstrap) {
+              if (
+                (await accounts.findOne({}, { session })) ||
+                (await workspaceData.findOne(
+                  {},
+                  { session, projection: { _id: 1 } },
+                )) ||
+                (await teamMembers.findOne(
+                  {},
+                  { session, projection: { _id: 1 } },
+                ))
+              )
+                return false;
+            } else {
+              const inviter = await accounts.findOne(
+                {
+                  _id: invitation.invitedBy,
+                  status: { $nin: ['deactivated', 'suspended'] },
+                },
+                { session },
+              );
+              if (
+                !inviter ||
+                !canInvite(inviter.role, invitation.role, inviter.inviteAdmins)
+              )
+                return false;
+            }
+            if (
+              invitation.memberId &&
+              !(await teamMembers.findOne(
+                {
+                  _id: invitation.memberId,
+                  email: invitation.email,
+                  active: true,
+                },
+                { session, collation: { locale: 'en', strength: 2 } },
+              ))
+            )
+              return false;
             const current = await invitations.findOneAndUpdate(
               {
                 _id: invitation._id,
+                ...validInvite,
+                tokenHash: digest(token),
+                email: invitation.email,
+                role: invitation.role,
                 status: 'pending',
                 expiresAt: { $gt: new Date() },
               },
               { $set: { status: 'accepted' } },
               { returnDocument: 'before', session },
             );
-            if (!current) return;
+            if (!current) return false;
             const account: WorkspaceAccount = {
               _id: current.email,
               emailNormalized: current.email,
               name: current.name,
+              verifiedAt: new Date(),
+              teamAccess: current.role === 'editor',
               role: current.role,
               ...(current.memberId && { memberId: current.memberId }),
               passwordHash,
@@ -188,7 +258,7 @@ export function workspaceAccessRoutes(
               },
               { session },
             );
-            return prepareSession(req, account, session);
+            return true;
           },
           {
             readConcern: { level: 'snapshot' },
@@ -209,26 +279,21 @@ export function workspaceAccessRoutes(
       });
       return;
     }
-    if (!respond) {
-      const completed = await invitations.findOne({
-        tokenHash: digest(token),
-        status: 'accepted',
-      });
-      if (completed) {
-        res.json({
-          accepted: true,
-          message: 'This invitation was already accepted. You can sign in.',
-        });
-        return;
-      }
+    if (!accepted) {
       res.status(410).json(invalidLink);
       return;
     }
-    respond(res, 201);
+    res.status(201).json({ accepted: true });
   });
 
   async function setupRequired(session?: ClientSession) {
-    return !(await accounts.findOne({}, { projection: { _id: 1 }, session }));
+    return (
+      !optionsBootstrap &&
+      !(await workspaceData.findOne({}, { projection: { _id: 1 }, session })) &&
+      !(await teamMembers.findOne({}, { projection: { _id: 1 }, session })) &&
+      !(await invitations.findOne({ bootstrap: true }, { session })) &&
+      !(await accounts.findOne({}, { projection: { _id: 1 }, session }))
+    );
   }
 
   router.get('/bootstrap-status', async (_req, res) => {
@@ -283,10 +348,9 @@ export function workspaceAccessRoutes(
         expiresAt,
       });
     }
-    console.info('Studio access email', {
+    serviceLog('info', 'email.access.setup-or-reset-link-stored', {
       requestId,
       purpose,
-      event: 'setup-or-reset-link-stored',
     });
     const action =
       purpose === 'setup'
@@ -302,14 +366,25 @@ export function workspaceAccessRoutes(
         `${action} · Shree Capture`,
         `${action}:\n\n${link.href}\n\nThis link expires after ${linkLifetimeMinutes} minutes and can be used once. If you did not request it, you can ignore this email.`,
       );
-      console.info('Studio access email', {
-        requestId,
-        purpose,
-        event: 'smtp-accepted',
-      });
+      serviceLog('info', 'email.access.smtp-accepted', { requestId, purpose });
+      if (account)
+        await workspaceAudit.insertOne({
+          action: 'auth.reset-request',
+          actor: account._id,
+          target: account._id,
+          timestamp: new Date(),
+          result: 'success',
+        });
       return 'accepted';
     } catch (error) {
       logSmtpFailure(requestId, purpose, 'smtp-send-failed', error);
+      if (account)
+        await workspaceAudit.insertOne({
+          action: 'auth.reset-request',
+          target: account._id,
+          timestamp: new Date(),
+          result: 'failure',
+        });
       await links.deleteOne({ _id: id });
       return 'failed';
     }
@@ -378,10 +453,9 @@ export function workspaceAccessRoutes(
       }
       if (purpose === 'setup') {
         if (!adminEmails?.has(email)) {
-          console.info('Studio access email', {
+          serviceLog('info', 'email.access.setup-address-rejected', {
             requestId,
             purpose,
-            event: 'setup-address-rejected',
           });
           res.status(403).json({
             message: 'This email is not authorised for Studio setup.',
@@ -403,10 +477,9 @@ export function workspaceAccessRoutes(
         3,
       );
       if (!permitted) {
-        console.info('Studio access email', {
+        serviceLog('info', 'email.access.address-rate-limited', {
           requestId,
           purpose,
-          event: 'address-rate-limited',
         });
         if (purpose === 'setup')
           res
@@ -440,10 +513,9 @@ export function workspaceAccessRoutes(
       }
       res.status(202).json(confirmed);
       void delivery.catch(() => {
-        console.error('Studio access email', {
+        serviceLog('error', 'email.access.database-operation-failed', {
           requestId,
           purpose,
-          event: 'database-operation-failed',
         });
       });
     });
@@ -487,11 +559,12 @@ export function workspaceAccessRoutes(
       ) {
         res.status(422).json({
           message:
-            'Use matching passwords with at least 8 characters and at most 256 UTF-8 bytes.',
+            'Use matching passwords with at least 15 characters and at most 256 UTF-8 bytes.',
         });
         return;
       }
       const passwordHash = await hashPassword(password);
+      let resetTarget = '';
       let respond: ((res: Response) => void) | undefined;
       try {
         respond = await client.withSession((session) =>
@@ -533,6 +606,7 @@ export function workspaceAccessRoutes(
                 );
                 return prepareSession(req, created, session);
               }
+              resetTarget = account._id;
               const updated = {
                 ...account,
                 passwordHash,
@@ -573,6 +647,13 @@ export function workspaceAccessRoutes(
         res.status(410).json(invalidLink);
         return;
       }
+      if (purpose === 'reset') {
+        const user = await accounts.findOne({ _id: resetTarget });
+        if (user) {
+          recheckAccount(user.emailNormalized);
+          void securityNotice(mail, user.emailNormalized, 'Password changed');
+        }
+      }
       respond(res);
     });
   }
@@ -602,10 +683,10 @@ function logSmtpFailure(
     smtp.responseCode <= 599
       ? smtp.responseCode
       : undefined;
-  console.error('Studio access email', {
+  serviceLog('warn', 'email.access.failure', {
     requestId,
     purpose,
-    event,
+    stage: event,
     code,
     status,
   });

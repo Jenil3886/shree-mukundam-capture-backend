@@ -1,7 +1,7 @@
 import { Algorithm, hash, verify } from '@node-rs/argon2';
 
 const maxPasswordBytes = 256;
-const minPasswordLength = 8;
+const minPasswordLength = 15;
 
 export function normalizeEmail(email: string) {
   return email.trim().toLowerCase();

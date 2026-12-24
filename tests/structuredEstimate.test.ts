@@ -691,6 +691,14 @@ test(
       localStorage.setItem('studio-appearance', 'dark'),
     );
     const errors: string[] = [];
+    const broadReads: string[] = [];
+    page.on('request', (request: { url: () => string }) => {
+      if (new URL(request.url()).pathname === '/api/workspace/records') {
+        const path = new URL(page.url()).pathname;
+        if (/^\/(estimates|enquiries|clients|bookings|documents)(\/|$)/.test(path))
+          broadReads.push(path);
+      }
+    });
     page.on('pageerror', (error: Error) => errors.push(error.message));
     await page.route(
       '**/*',
@@ -730,12 +738,35 @@ test(
     assert.equal(reads.length, 1);
     assert.match(reads[0], /^catalog\?authoring=1&draftOwner=/);
     const startedFilter = performance.now();
-    const lookup = page.getByLabel('Find a client', { exact: true });
+    const select = page.getByRole('button', {
+      name: 'Existing client',
+      exact: true,
+    });
+    await select.click();
+    const lookup = page.getByRole('combobox', { name: 'Filter options' });
+    const response = page.waitForResponse(
+      (r: { url: () => string }) =>
+        new URL(r.url()).pathname.endsWith('/clients/options') &&
+        new URL(r.url()).searchParams.get('q') === 'client 1999',
+    );
     await lookup.fill('client 1999');
-    const select = page.getByLabel('Existing client', { exact: true });
-    await select.locator('option').nth(1).waitFor({ state: 'attached' });
-    assert.equal(await select.locator('option').count(), 2);
-    await select.selectOption(matchingClient);
+    const matches = await (await response).json();
+    assert.deepEqual(
+      matches.items.map((item: { id: string }) => item.id),
+      [matchingClient],
+    );
+    const option = page.getByRole('option', {
+      name: /Synthetic directory client 1999/,
+    });
+    await option.waitFor();
+    assert.equal(
+      await page
+        .getByRole('listbox', { name: 'Matching options' })
+        .getByRole('option')
+        .count(),
+      2,
+    );
+    await option.click();
     assert.equal(
       await page.getByLabel('Client name', { exact: true }).inputValue(),
       'Synthetic directory client 1999',
@@ -744,7 +775,12 @@ test(
       'Phase 5 client search and selection ms',
       Math.round(performance.now() - startedFilter),
     );
-    await select.selectOption('');
+    await select.click();
+    await page.getByRole('option', { name: 'New client', exact: true }).click();
+    assert.equal(
+      await page.getByLabel('Client name', { exact: true }).inputValue(),
+      '',
+    );
     const title = page.getByLabel('Estimate title', { exact: true });
     await title.fill('Discard this draft');
     await page
@@ -1099,6 +1135,7 @@ test(
       await f.c.estimateVersions.countDocuments({ quoteId: wedding.quoteId }),
       2,
     );
+    assert.deepEqual(broadReads, []);
     assert.deepEqual(errors, []);
   },
 );

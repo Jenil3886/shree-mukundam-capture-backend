@@ -1,3 +1,4 @@
+import { environmentMode } from '../server/environment.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { MongoClient, type ClientSession } from 'mongodb';
@@ -31,7 +32,7 @@ assert.ok(
   'Use --apply and/or --isolated. Omit --apply for a dry run.',
 );
 assert.notEqual(
-  process.env.NODE_ENV,
+  environmentMode(),
   'production',
   'This seed only runs in local development.',
 );

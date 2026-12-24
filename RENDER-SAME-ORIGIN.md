@@ -73,6 +73,9 @@ Open `https://shree-capture-api.onrender.com/build-info.json` to verify the
 resolved Studio, backend, and portfolio commits in the served release. The build
 info and HTML are served with `no-store`. Content-hashed assets are immutable.
 
+For PDF-enabled releases, also follow the [PDF runtime deployment guide](DOCUMENT-RUNTIME.md)
+and validate the browser sandbox and persistent archive on isolated staging.
+
 **Existing API Web Service** (`shree-capture-api`):
 
 - Build Command: `npm ci --include=dev && npm run build && sh scripts/build-hosted-frontends.sh`
@@ -263,3 +266,15 @@ On a staging instance with a disposable database, verify:
 
 [Render Static Site rewrites](https://render.com/docs/redirects-rewrites) ·
 [Render health checks](https://render.com/docs/health-checks)
+
+## Maintenance release gate
+
+Use the [operations runbook](OPERATIONS.md) to confirm the off-host backup and
+restore procedure, rotate known exposed credentials, and review health and
+logs. Preserve the approved same-origin deployment and the `/healthz` check.
+Use an isolated Linux instance with the production-equivalent disk mount
+before approving backend document issuance. The owner approves issuance and
+production deployment separately. Production rollback should restore the
+approved application revision and continue using the existing data and archive.
+If data recovery is required, verify the coordinated backup in isolation
+before an approved cutover.

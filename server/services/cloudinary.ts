@@ -6,6 +6,7 @@ export type UploadedAsset = Pick<
   'src' | 'width' | 'height' | 'variants'
 >;
 export interface PhotoStorage {
+  verify?(): Promise<void>;
   upload(bytes: Buffer, publicId: string): Promise<UploadedAsset>;
   remove(publicId: string): Promise<void>;
 }
@@ -23,6 +24,10 @@ export function cloudinaryStorage(config: {
   });
 
   return {
+    async verify() {
+      const result = await cloudinary.api.ping({ timeout: 8000 });
+      if (result?.status !== 'ok') throw new Error('Cloudinary ping failed.');
+    },
     async upload(bytes, publicId) {
       const asset = await new Promise<UploadApiResponse>((resolve, reject) => {
         const stream = cloudinary.uploader.upload_stream(

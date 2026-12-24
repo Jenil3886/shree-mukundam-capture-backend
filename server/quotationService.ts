@@ -1,3 +1,4 @@
+import { isProduction } from './environment.js';
 import { deliveryRules } from './packageDelivery.js';
 import { errorDetails, serviceLog } from './serviceLog.js';
 import {
@@ -506,7 +507,7 @@ export function quotationService(
 
   async function issue(actor: Actor, input: IssueInput) {
     await allowed(actor);
-    if (process.env.NODE_ENV === 'production')
+    if (isProduction())
       return error(
         503,
         'Production issuance requires separate launch authorization.',
@@ -725,7 +726,8 @@ export function quotationService(
       if (bytes.length !== artifact.byteCount)
         throw new Error('Object length mismatch.');
       return { bytes, checksum: artifact.checksum };
-    } catch {
+    } catch (cause) {
+      serviceLog('warn', 'documents.archive.read.failure', errorDetails(cause));
       await c.quoteArtifacts.updateOne(
         { _id: key, checksum: artifact.checksum },
         { $set: { state: 'damaged' } },
@@ -762,26 +764,8 @@ export function quotationService(
     };
   }
   async function states() {
-    const controls = await c.quoteControls
-      .find({ active: { $exists: true } }, { projection: { active: 1 } })
-      .toArray();
-    const keys = controls.flatMap((control) =>
-      control.active ? [control.active] : [],
-    );
-    const issues = await c.quoteIssues.find({ _id: { $in: keys } }).toArray();
-    const artifacts = new Map(
-      (await c.quoteArtifacts.find({ _id: { $in: keys } }).toArray()).map(
-        (artifact) => [artifact._id, artifact],
-      ),
-    );
-    return Object.fromEntries(
-      issues.map((issue) => [
-        issue.quoteId,
-        lifecycle(issue, artifacts.get(issue._id) ?? null, now()),
-      ]),
-    );
+    return Object.fromEntries(await activeStates(c, now));
   }
-
   async function detail(actor: Actor, quoteId: string) {
     const config = await settings();
     const control = await c.quoteControls.findOne({ _id: quoteId });
@@ -1137,11 +1121,8 @@ export function quotationService(
     });
     try {
       await runtime.verifier.send(identity.address, code);
-    } catch {
-      console.warn({
-        event: 'verification.delivery.failure',
-        operationId: randomUUID(),
-      });
+    } catch (cause) {
+      serviceLog('warn', 'verification.delivery.failure', errorDetails(cause));
       await c.quoteVerification.deleteOne({ _id: challenge });
       return error(
         503,
@@ -1427,3 +1408,39 @@ export function quotationService(
   };
 }
 export type QuotationService = ReturnType<typeof quotationService>;
+
+export async function activeStates(
+  c: StudioCollections,
+  now: () => Date,
+  ids?: string[],
+) {
+  if (ids?.length === 0) return new Map<string, string>();
+  const controls = await c.quoteControls
+    .find(
+      { ...(ids ? { _id: { $in: ids } } : {}), active: { $exists: true } },
+      { projection: { active: 1 } },
+    )
+    .toArray();
+  const keys = controls.flatMap((control) =>
+    control.active ? [control.active] : [],
+  );
+  const issues = await c.quoteIssues
+    .find(
+      { _id: { $in: keys } },
+      { projection: { quoteId: 1, state: 1, 'content.expiresAt': 1 } },
+    )
+    .toArray();
+  const artifacts = new Map(
+    (
+      await c.quoteArtifacts
+        .find({ _id: { $in: keys } }, { projection: { state: 1 } })
+        .toArray()
+    ).map((artifact) => [artifact._id, artifact]),
+  );
+  return new Map<string, string>(
+    issues.map((issue) => [
+      issue.quoteId,
+      lifecycle(issue, artifacts.get(issue._id) ?? null, now()),
+    ]),
+  );
+}

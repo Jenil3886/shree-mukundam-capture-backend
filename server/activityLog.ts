@@ -3,6 +3,40 @@ import type { Filter } from 'mongodb';
 import type { StudioCollections, WorkspaceAuditEvent } from './database.js';
 
 const labels = new Map([
+  [
+    'backup.policy',
+    ['Backup protection updated', 'Backup protection update failed'],
+  ],
+  [
+    'backup.delete-override',
+    ['Backup protection overridden', 'Backup protection override failed'],
+  ],
+  ['backup.verify', ['Backup verified', 'Backup verification failed']],
+  ['backup.download-start', ['Backup download started', 'Download blocked']],
+  ['backup.download', ['Backup downloaded', 'Backup download failed']],
+  [
+    'backup.delete-start',
+    ['Backup deletion requested', 'Backup deletion blocked'],
+  ],
+  ['backup.delete', ['Backup deleted', 'Backup deletion failed']],
+  ['auth.password-change', ['Password changed', 'Password change failed']],
+  [
+    'auth.reset-request',
+    ['Password reset email sent', 'Password reset email failed'],
+  ],
+  [
+    'owner.initialize',
+    ['Owner invitation prepared', 'Owner initialization failed'],
+  ],
+  [
+    'ownership.transfer',
+    ['Ownership transferred', 'Ownership transfer failed'],
+  ],
+  [
+    'invitation.delivery',
+    ['Invitation delivered to email provider', 'Invitation email failed'],
+  ],
+  ['member.deactivate', ['Account deactivated', 'Deactivation failed']],
   ['auth.login', ['Signed in', 'Failed login attempt']],
   ['auth.logout', ['Signed out', 'Sign-out failed']],
   ['auth.owner-setup', ['Owner account set up', 'Owner setup failed']],
@@ -12,7 +46,7 @@ const labels = new Map([
     'session.revoke-all',
     ['All sessions revoked', 'Bulk session revocation failed'],
   ],
-  ['invitation.create', ['Team invitation sent', 'Invitation failed']],
+  ['invitation.create', ['Team invitation created', 'Invitation failed']],
   ['invitation.resend', ['Team invitation resent', 'Invitation resend failed']],
   ['invitation.revoke', ['Invitation revoked', 'Invitation revocation failed']],
   [

@@ -1,3 +1,4 @@
+import { isProduction } from './environment.js';
 import { canonical, checksum } from './quotationContent.js';
 import {
   validatePdf,
@@ -276,8 +277,7 @@ export function stagedQuotationRenderer(
   version: string,
   worker: Operation<RenderJob, RenderResult>,
 ): QuotationRenderer {
-  if (!version || process.env.NODE_ENV === 'production')
-    throw new Error('Staging renderer disabled.');
+  if (!version || isProduction()) throw new Error('Staging renderer disabled.');
   return {
     version,
     async render(content) {
@@ -322,7 +322,7 @@ export async function prepareIsolatedQuotationRuntime(input: {
 }): Promise<QuotationRuntime> {
   const origin = new URL(input.origin);
   if (
-    process.env.NODE_ENV === 'production' ||
+    isProduction() ||
     !['127.0.0.1', '[::1]', 'localhost'].includes(origin.hostname) ||
     !['http:', 'https:'].includes(origin.protocol) ||
     origin.username ||

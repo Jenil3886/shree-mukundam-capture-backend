@@ -4,4 +4,13 @@ coverage/
 .env
 .env.*
 !.env.example
+!.env.production.example
 /.local/quotation-artifacts/
+
+/.local/development-mongo/
+/.local/development-access-mail/
+
+# Operator recovery artifacts.
+*.shreebackup
+*.shreebackup.partial
+*.shreebackup.json

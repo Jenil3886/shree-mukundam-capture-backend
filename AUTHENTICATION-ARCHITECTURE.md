@@ -68,31 +68,28 @@ protected HTTP request checks the active session regardless of SSE delivery.
   stops the refresh sequence when the tab is hidden or a read fails.
 - `GET /livez` confirms the HTTP process is serving. `GET /healthz` checks
   database readiness within two seconds. Normal startup validates settings,
-  connects to MongoDB, ensures indexes, runs the existing account migration
-  and seeds missing placement IDs before listening. Shutdown allows active
-  connections five seconds before closing them.
+  binds HTTP, then connects to MongoDB and prepares the app. API traffic
+  receives 503 until startup finishes. Shutdown drains active connections.
 
 ## Local configuration and troubleshooting
 
-Run `npm ci` in all three sibling repositories and use the pinned Node
-version. From this API repository, copy `.env.example` to `.env` once,
-configure a **development** MongoDB replica set, then run `npm run dev:stack`.
-Ctrl-C stops the processes the command starts. If one of its ports is in use,
-the launcher exits and identifies the port. It leaves the existing process
-running.
+Use the pinned Node.js version and run `npm ci` in each repository.
+Start the local MongoDB replica set independently. Configure the backend
+and each frontend from their environment examples, then run `npm run dev`
+in a separate terminal for each repository. Ctrl+C stops that app.
 
 | Setting                                                                | Local value or purpose                                                                   |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `MONGODB_URI`, `MONGODB_DB`                                            | Writable development replica set and database. Use a different database from production. |
 | `SITE_ORIGIN`, `STUDIO_ORIGIN`                                         | `http://localhost:5175` and `http://localhost:5181`                                      |
-| `VITE_API_BASE_URL`                                                    | Unset or `/api` locally. Vite forwards to `http://127.0.0.1:3001`.                       |
+| `VITE_API_BASE_URL`                                                    | `http://localhost:3001/api` in both frontend development environments.                       |
 | `VITE_PORTFOLIO_URL`, `VITE_STUDIO_URL`                                | The matching localhost website and Studio links.                                         |
 | `STUDIO_ADMIN_EMAILS`                                                  | Existing approved owner email for initial setup of an empty database.                    |
 | `SMTP_URL`, `SMTP_FROM`                                                | Test mail transport and approved sender for setup, password resets and invitations.      |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Development photo storage credentials when exercising uploads.                           |
 
 Diagnose with `curl -i http://127.0.0.1:3001/healthz` and
-`curl -i http://localhost:5181/api/workspace/access/bootstrap-status`. A
+`curl -i http://localhost:3001/api/workspace/access/bootstrap-status`. A
 healthy database returns 200 from both. The unsigned session endpoint
 returns 401. If `/livez` responds and `/healthz` returns 503, check database
 connectivity. Keep secret values out of screenshots, terminals shared externally
@@ -117,6 +114,21 @@ For the HTTPS browser suite, build the hosted apps using the local source
 overrides in the Render guide. Use the output directory that contains the
 Studio and portfolio builds as `AUTH_TEST_FRONTENDS`. Generate a disposable
 self-signed `cert.pem` and `key.pem` in `AUTH_TEST_TLS_DIR` for `studio.test`.
-Set `STUDIO_TEST_CHROME` to the Chrome binary and run `npm run test:auth-browser`.
-This suite uses the local MongoDB replica on 127.0.0.1:27017 and creates and
-removes its own test database. It does not use the application’s `.env`.
+Set `STUDIO_TEST_CHROME` to the Chrome binary and `IAM_TEST_MONGODB_URI` to a disposable loopback replica set, then run `npm run test:auth-browser`.
+This suite creates and removes its own database on the configured loopback
+replica set. Keep the application’s `.env` outside this test configuration.
+
+## System Health and credential handling
+
+`GET /api/workspace/system-health` uses the existing live Studio session and
+requires the Owner role. It returns operational states, timestamps and
+measured volume usage with `Cache-Control: private, no-store`. The portfolio
+editor, Manager/Admin and Editor permissions do not grant access.
+
+Keep MongoDB, SMTP and Cloudinary credentials in backend or operator secret
+configuration. The frontend receives only public build configuration. Backend
+service logs use request IDs, event names, versions and safe error codes.
+Authentication audit records remain inside the authorized business audit
+store. Use the [credential rotation runbook](OPERATIONS.md#credential-rotation-for-the-owner)
+for exposed credentials and [monitoring](OPERATIONS.md#availability-and-failures)
+for delivery and session incidents.

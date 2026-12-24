@@ -1,4 +1,7 @@
-import { claimNewDocuments, prepareDocumentSequences } from './documentNumbers.js';
+import {
+  claimNewDocuments,
+  prepareDocumentSequences,
+} from './documentNumbers.js';
 import { createHash, randomUUID as uid } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -18,7 +21,14 @@ import {
   money,
 } from './workspaceModel.js';
 import { issue } from './workspaceActions.js';
-import { WorkspaceError } from './workspaceCommands.js';
+import {
+  projectOptions,
+  financialQuery,
+  financialView,
+  expensePage,
+  legacyPage,
+} from './financeViews.js';
+import { blankWorkspace, WorkspaceError } from './workspaceCommands.js';
 import { hasPermission } from './permissions.js';
 
 const day = () =>
@@ -134,29 +144,48 @@ function sum(xs: number[]) {
   if (!Number.isSafeInteger(n)) reject('Amount outside supported range.');
   return n;
 }
-const owner = (d: StudioData, p: Payment) =>
-  p.clientId || d.bookings.find((b) => b.id === p.bookingId)?.clientId;
-function available(d: StudioData, p: Payment) {
+function available(entries: Payment[], p: Payment) {
   if (p.reservedFor) return 0;
-  const entries = d.payments.filter(
-    (t) => t.id === p.id || t.reverses === p.id,
-  );
   return sum(
     entries.map((t) => toPaise(t.amount) - sum(splits(t).map((s) => s.paise))),
   );
 }
 export function report(d: StudioData, jobs: EditingJob[]) {
+  // Index references for this one snapshot. Keep the canonical split and
+  // milestone calculations, including refunds and multi-project allocations.
+  const numbers = new Map(d.documents.map((doc) => [doc.id, doc.number]));
+  const clients = new Map(d.bookings.map((b) => [b.id, b.clientId]));
+  const byProject = new Map<string, Payment[]>();
+  const reversals = new Map<string, Payment[]>();
+  function append(index: Map<string, Payment[]>, key: string, p: Payment) {
+    const group = index.get(key) ?? [];
+    group.push(p);
+    index.set(key, group);
+  }
+  for (const payment of d.payments) {
+    if (payment.reverses) append(reversals, payment.reverses, payment);
+    for (const id of new Set(splits(payment).map((s) => s.project)))
+      append(byProject, id, payment);
+  }
   const events = d.finance || [];
+  const histories = new Map<string, FinancialEvent[]>();
+  for (const entry of events)
+    if (entry.project) {
+      const group = histories.get(entry.project) ?? [];
+      group.push(entry);
+      histories.set(entry.project, group);
+    }
   const voids = new Set(
     events.filter((e) => e.type === 'void').map((e) => e.doc),
   );
   const invoices = d.documents.filter((x) => x.kind === 'Final Bill');
+  const latestBill = new Map(invoices.map((x) => [x.bookingId || x.jobId, x]));
   const projects = [
     ...d.bookings.map((b) => ({
       id: b.id,
       client: b.clientId,
       name:
-        (d.documents.find((x) => x.id === b.orderId)?.number || 'Booking') +
+        (numbers.get(b.orderId) || 'Booking') +
         ' · ' +
         (b.events[0]?.name || b.date),
       booking: b,
@@ -172,7 +201,7 @@ export function report(d: StudioData, jobs: EditingJob[]) {
         job: j,
       })),
   ].map(({ id, client, name, job, booking }) => {
-    const history = events.filter((e) => e.project === id);
+    const history = histories.get(id) ?? [];
     const terms = history.findLast(
       (e) => e.type === 'agreement' || e.type === 'settle',
     );
@@ -193,18 +222,18 @@ export function report(d: StudioData, jobs: EditingJob[]) {
     const extra = sum(adjustments.map((e) => Math.max(0, e.paise!))),
       discount = -sum(adjustments.map((e) => Math.min(0, e.paise!)));
     const agreed = base === null && !terms ? null : subtotal + extra - discount;
-    const bills = invoices.filter((x) => (x.bookingId || x.jobId) === id);
-    const latest = bills.at(-1);
+    const latest = latestBill.get(id);
+    const scoped = { ...d, payments: byProject.get(id) ?? [] };
     const invoice = latest && !voids.has(latest.id) ? latest : undefined;
     const billed = invoice ? toPaise(invoice.total) : 0,
-      paid = toPaise(netReceived(d, id));
+      paid = toPaise(netReceived(scoped, id));
     const last = history.findLast((entry) => entry.type !== 'timing');
     const cancelled = (booking?.status || job?.state) === 'Cancelled';
     return {
       id,
       client,
       name,
-      reference: booking ? d.documents.find((doc) => doc.id === booking.orderId)?.number : job?.ref,
+      reference: booking ? numbers.get(booking.orderId) : job?.ref,
       structured: !!booking?.acceptedOn,
       kind: booking ? 'Photography' : 'Editing',
       cancelled,
@@ -248,30 +277,31 @@ export function report(d: StudioData, jobs: EditingJob[]) {
           basis: m.basis,
           amountPaise: m.amountPaise,
         }),
-        remaining: toPaise(m.amount) - toPaise(onMilestone(d, id, m.id)),
+        remaining: toPaise(m.amount) - toPaise(onMilestone(scoped, id, m.id)),
       })),
     };
   });
   const payments = d.payments.map((p) => ({
     ...p,
-    client: owner(d, p),
-    number: d.documents.find((x) => x.id === p.receiptId)?.number,
-    available: p.kind === 'Payment' ? available(d, p) : 0,
+    client: p.clientId || (p.bookingId ? clients.get(p.bookingId) : undefined),
+    number: p.receiptId ? numbers.get(p.receiptId) : undefined,
+    available:
+      p.kind === 'Payment'
+        ? available([p, ...(reversals.get(p.id) ?? [])], p)
+        : 0,
     splits: splits(p),
     left:
       toPaise(p.amount) +
-      sum(
-        d.payments
-          .filter((x) => x.reverses === p.id)
-          .map((x) => toPaise(x.amount)),
-      ),
+      sum((reversals.get(p.id) ?? []).map((x) => toPaise(x.amount))),
   }));
+  const projectIndex = new Map(projects.map((p) => [p.id, p]));
   return {
     projects,
     payments,
     events,
     documents: invoices.map((doc) => {
-      const p = projects.find((p) => p.id === (doc.bookingId || doc.jobId));
+      const key = doc.bookingId || doc.jobId;
+      const p = key ? projectIndex.get(key) : undefined;
       return {
         id: doc.id,
         number: doc.number,
@@ -412,14 +442,38 @@ export function post(
       lines.push({ label: 'Unallocated client advance', value: balance / 100 });
     const allocations = splits(p);
     const linked = [...new Set(allocations.map((line) => line.project))];
-    const completelyPaid = linked.length > 0 && !balance && linked.every((key) =>
-      get(key).remaining === sum(allocations.filter((line) => line.project === key).map((line) => line.paise)));
-    const advance = !linked.length || allocations.every((line) => d.bookings
-      .find((booking) => booking.id === line.project)?.milestones
-      .some((row) => row.id === line.milestone &&
-        (row.paymentTrigger === 'booking' || row.paymentTrigger === 'acceptance')));
-    const receiptType = p.kind !== 'Payment' ? undefined
-      : completelyPaid ? 'FinalReceipt' : advance ? 'AdvanceReceipt' : 'PartialReceipt';
+    const completelyPaid =
+      linked.length > 0 &&
+      !balance &&
+      linked.every(
+        (key) =>
+          get(key).remaining ===
+          sum(
+            allocations
+              .filter((line) => line.project === key)
+              .map((line) => line.paise),
+          ),
+      );
+    const advance =
+      !linked.length ||
+      allocations.every((line) =>
+        d.bookings
+          .find((booking) => booking.id === line.project)
+          ?.milestones.some(
+            (row) =>
+              row.id === line.milestone &&
+              (row.paymentTrigger === 'booking' ||
+                row.paymentTrigger === 'acceptance'),
+          ),
+      );
+    const receiptType =
+      p.kind !== 'Payment'
+        ? undefined
+        : completelyPaid
+          ? 'FinalReceipt'
+          : advance
+            ? 'AdvanceReceipt'
+            : 'PartialReceipt';
     p.receiptId = snapshot({
       kind: 'Payment Receipt',
       receiptType,
@@ -751,13 +805,131 @@ export function billingRoutes(c: StudioCollections, client: MongoClient) {
     next();
   });
   router.get('/', async (_req, res) => {
+    const view =
+      _req.query.view === undefined ? undefined : financialQuery(_req.query);
+    if (view?.view === 'options') {
+      const [row, jobs] = await Promise.all([
+        c.workspaceData.findOne(
+          { _id: 'studio' },
+          {
+            projection: {
+              revision: 1,
+              'data.clients.name': 1,
+              'data.clients.id': 1,
+              'data.documents.id': 1,
+              'data.documents.number': 1,
+              'data.bookings.id': 1,
+              'data.bookings.date': 1,
+              'data.bookings.events.name': 1,
+              'data.bookings.orderId': 1,
+              'data.bookings.clientId': 1,
+            },
+          },
+        ),
+        c.editingJobs
+          .find(view.who ? { clientId: view.who } : {}, {
+            projection: { name: 1, ref: 1, bookingId: 1, clientId: 1 },
+          })
+          .toArray(),
+      ]);
+      return res.json({
+        revision: row?.revision ?? 0,
+        ...projectOptions(row?.data ?? blankWorkspace(), jobs, view),
+      });
+    }
+    if (view?.view === 'expenses' || view?.view === 'legacy') {
+      const legacy = view.view === 'legacy';
+      const row = await c.workspaceData.findOne(
+        { _id: 'studio' },
+        {
+          projection: {
+            revision: 1,
+            'data.clients.id': 1,
+            'data.clients.name': 1,
+            'data.expenses': 1,
+            'data.bookings.id': 1,
+            'data.bookings.clientId': 1,
+            ...(legacy
+              ? {
+                  'data.bookings.date': 1,
+                  'data.bookings.status': 1,
+                  'data.bookings.total': 1,
+                  'data.bookings.events.date': 1,
+                  'data.payments': 1,
+                }
+              : {
+                  'data.documents.id': 1,
+                  'data.documents.number': 1,
+                  'data.documents.projectReference': 1,
+                }),
+          },
+        },
+      );
+      const d = row?.data ?? blankWorkspace(),
+        revision = row?.revision ?? 0;
+      if (legacy) return res.json({ revision, ...legacyPage(d, view) });
+      const result = expensePage(d, view);
+      const ids = result.data.expenses.flatMap((e) =>
+        e.jobId ? [e.jobId] : [],
+      );
+      const jobs = ids.length
+        ? await c.editingJobs
+            .find({ _id: { $in: ids } }, { projection: { name: 1, ref: 1 } })
+            .toArray()
+        : [];
+      return res.json({
+        revision,
+        total: result.total,
+        data: {
+          ...result.data,
+          jobs: jobs.map((j) => ({ id: j._id, name: j.ref + ' · ' + j.name })),
+        },
+      });
+    }
+    const booking =
+      _req.query.booking === undefined
+        ? undefined
+        : id.safeParse(_req.query.booking);
+    if (
+      booking &&
+      !hasPermission(res.locals.workspaceActor.role, 'bookings.read')
+    )
+      reject('Booking access required.', 403);
+    if (booking && !booking.success) reject('Invalid booking.', 400);
     const result = await client.withSession((session) =>
       session.withTransaction(
         async () => {
           const workspace = await c.workspaceData.findOne(
             { _id: 'studio' },
-            { session },
+            {
+              session,
+              projection: {
+                revision: 1,
+                'data.clients.id': 1,
+                'data.clients.name': 1,
+                'data.bookings': 1,
+                'data.payments': 1,
+                'data.finance': 1,
+                'data.documents.id': 1,
+                'data.documents.number': 1,
+                'data.documents.date': 1,
+                'data.documents.total': 1,
+                'data.documents.kind': 1,
+                'data.documents.client.id': 1,
+                'data.documents.bookingId': 1,
+                'data.documents.jobId': 1,
+              },
+            },
           );
+          if (!workspace && view)
+            return {
+              revision: 0,
+              ...financialView(
+                blankWorkspace(),
+                report(blankWorkspace(), []),
+                view,
+              ),
+            };
           if (!workspace)
             return {
               revision: 0,
@@ -766,17 +938,63 @@ export function billingRoutes(c: StudioCollections, client: MongoClient) {
               documents: [],
               events: [],
             };
+          const target = booking?.success
+            ? must(workspace.data.bookings.find((b) => b.id === booking.data))
+            : undefined;
           const jobs = await c.editingJobs
-            .find(
-              {},
-              {
-                session,
-                projection: { 'outputs.files': 0, 'outputs.batches': 0 },
-              },
-            )
+            .find(target ? { clientId: target.clientId } : {}, {
+              session,
+              projection: { 'outputs.files': 0, 'outputs.batches': 0 },
+            })
             .toArray();
+          const ledger = report(workspace.data, jobs);
+          if (view)
+            return {
+              revision: workspace.revision,
+              ...financialView(workspace.data, ledger, view),
+            };
+          if (target) {
+            const projects = ledger.projects
+              .filter((p) => p.client === target.clientId)
+              .map(
+                ({
+                  id,
+                  name,
+                  client,
+                  kind,
+                  cancelled,
+                  settled,
+                  agreed,
+                  paid,
+                  remaining,
+                  milestones,
+                  invoice,
+                  structured,
+                }) => ({
+                  id,
+                  name,
+                  client,
+                  kind,
+                  cancelled,
+                  settled,
+                  agreed,
+                  paid,
+                  remaining,
+                  milestones,
+                  invoice,
+                  structured,
+                }),
+              );
+            return {
+              revision: workspace.revision,
+              projects,
+              events: [],
+              payments: [],
+              documents: [],
+            };
+          }
           return {
-            ...report(workspace.data, jobs),
+            ...ledger,
             revision: workspace.revision,
           };
         },
@@ -863,7 +1081,8 @@ export function billingRoutes(c: StudioCollections, client: MongoClient) {
             category: 'business',
             actor: email,
             action: 'billing.' + op.type,
-            documentNumber: w.data.documents.find((doc) => doc.id === event.doc)?.number,
+            documentNumber: w.data.documents.find((doc) => doc.id === event.doc)
+              ?.number,
             operationId: body.requestId,
             projectId: 'project' in op ? op.project : undefined,
             target: result.id || body.client,

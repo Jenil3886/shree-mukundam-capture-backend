@@ -92,6 +92,8 @@ test(
       .waitFor();
     await field('Client name').fill('Asha & Kiran');
     await field('Mobile number (optional)').fill('9000000001');
+    assert.equal(await field('Client name').inputValue(),'Asha & Kiran');
+    assert.equal(await field('Mobile number (optional)').inputValue(),'9000000001');
     await button('Continue').click();
     await button('Edit Event').click();
     await field('Event name').fill('Haldi');

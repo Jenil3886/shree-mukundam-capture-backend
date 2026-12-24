@@ -1,3 +1,4 @@
+import { isProduction } from '../server/environment.js';
 import process from 'node:process';
 import console from 'node:console';
 import { randomBytes } from 'node:crypto';
@@ -15,7 +16,7 @@ import { stagingEmail } from '../server/stagingAdapters.js';
 
 const uri = process.env.IAM_TEST_MONGODB_URI ?? '';
 if (
-  process.env.NODE_ENV === 'production' ||
+  isProduction() ||
   !/^mongodb:\/\/127\.0\.0\.1:37\d{3}\/\?replicaSet=\w+$/.test(uri)
 )
   throw new Error('Staff acceptance requires a disposable loopback replica.');

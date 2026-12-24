@@ -1,0 +1,21 @@
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!server/
+!server/**
+!assets/
+!assets/documents/
+!assets/documents/**
+!scripts/
+!scripts/copy-document-assets.mjs
+!Dockerfile.documents
+
+# Keep private environment files excluded even under an allowed subtree.
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.shreebackup
+**/*.shreebackup.partial
+!scripts/backup.mjs

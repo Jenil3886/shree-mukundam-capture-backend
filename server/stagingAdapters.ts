@@ -1,3 +1,4 @@
+import { isProduction } from './environment.js';
 import { checksum } from './quotationContent.js';
 import {
   validatePdf,
@@ -89,7 +90,7 @@ export function stagingEmail(
   secret: string,
   sink: (address: string, code: string) => Promise<void>,
 ): QuotationVerifier {
-  if (process.env.NODE_ENV === 'production' || Buffer.byteLength(secret) < 32)
+  if (isProduction() || Buffer.byteLength(secret) < 32)
     throw Error('Staging verifier disabled.');
   return {
     method: 'isolated-email-otp',

@@ -263,9 +263,15 @@ it('sets up an Owner, accepts a role invitation once, and enforces role boundari
       ownerCookie,
     );
     assert.equal(invited.status, 201);
-    const invitedCookie = invited.headers.get('set-cookie')?.split(';')[0];
+    assert.equal(invited.headers.get('set-cookie'), null);
+    const signIn = await call(
+      '/workspace/login',
+      { email: 'ops.manager@example.test', password: 'Manager-password-184!' },
+      ownerCookie,
+    );
+    const invitedCookie = signIn.headers.get('set-cookie')?.split(';')[0];
     assert.ok(invitedCookie);
-    const invitedIdentity = await invited.json();
+    const invitedIdentity = await signIn.json();
     assert.equal(invitedIdentity.email, 'ops.manager@example.test');
     assert.equal(invitedIdentity.role, 'manager');
     assert.equal(
@@ -428,8 +434,8 @@ it('sets up an Owner, accepts a role invitation once, and enforces role boundari
           confirmation: 'Manager-password-184!',
         })
       ).status,
-      200,
-      'a retry after committed acceptance should be stable',
+      410,
+      'accepted tokens cannot be reused',
     );
 
     const managerLogin = await call('/workspace/login', {

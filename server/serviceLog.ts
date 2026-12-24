@@ -1,3 +1,21 @@
+import { readFileSync } from 'node:fs';
+
+function packageVersion() {
+  for (const path of ['../package.json', '../../package.json']) {
+    try {
+      const { version } = JSON.parse(
+        readFileSync(new URL(path, import.meta.url), 'utf8'),
+      );
+      if (typeof version === 'string') return version;
+    } catch {
+      // Source and compiled modules have different directory depths.
+    }
+  }
+  return 'unknown';
+}
+
+export const applicationVersion = packageVersion();
+
 export function errorDetails(error: unknown) {
   const type = error instanceof Error ? error.name : 'UnknownError';
   const code =
@@ -13,17 +31,24 @@ export function errorDetails(error: unknown) {
   };
 }
 
+export function serviceLogLine(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  fields: Record<string, unknown>,
+) {
+  return JSON.stringify({
+    timestamp: new Date().toISOString(),
+    level,
+    version: applicationVersion,
+    event,
+    ...fields,
+  });
+}
+
 export function serviceLog(
   level: 'info' | 'warn' | 'error',
   event: string,
   fields: Record<string, unknown>,
 ) {
-  console[level](
-    JSON.stringify({
-      timestamp: new Date().toISOString(),
-      level,
-      event,
-      ...fields,
-    }),
-  );
+  console[level](serviceLogLine(level, event, fields));
 }

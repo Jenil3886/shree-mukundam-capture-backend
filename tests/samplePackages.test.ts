@@ -7,6 +7,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   chromeQuotationRenderer,
+  documentAssets,
   privateLocalStorage,
 } from '../server/quotationArtifacts.js';
 import { defaultConfiguration } from '../server/quotationContent.js';
@@ -316,24 +317,12 @@ test(
   },
   async (t) => {
     assert.match(mongo!, /^mongodb:\/\/(?:127\.0\.0\.1|localhost):\d+\//);
-    // Keep the loopback API in development when Vite preview initializes in this process.
-    process.env.NODE_ENV = 'development';
     process.env.STUDIO_STRUCTURED_ESTIMATES = 'false';
     delete process.env.STUDIO_PUBLIC_PACKAGES;
     const temp = await mkdtemp(join(tmpdir(), 'shree-package-pdf-'));
     t.after(() => rm(temp, { recursive: true, force: true }));
     if (artifacts) await mkdir(artifacts, { recursive: true });
-    const paths = {
-      logo: join(studio!, 'public/brand/shree-capture-dark.png'),
-      serif: join(
-        studio!,
-        'node_modules/@fontsource/cormorant-garamond/files/cormorant-garamond-latin-600-normal.woff2',
-      ),
-      sans: join(
-        studio!,
-        'node_modules/@fontsource/dm-sans/files/dm-sans-latin-400-normal.woff2',
-      ),
-    };
+    const paths = documentAssets;
     let renders = 0;
     const renderer = chromeQuotationRenderer(
       chrome!,

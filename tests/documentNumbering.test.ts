@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
   documentDay,
   documentFilename,
+  safeFilenameNumber,
   pdfAttachment,
   teamDocumentFilename,
 } from '../server/documentNames.js';
@@ -20,6 +21,9 @@ const {
 } = process.env;
 
 test('document filenames sanitize personal identifiers and use the IST issue date', () => {
+  const internal = 'c057ca07-670f-4070-8d3f-527e105e67c5';
+  assert.equal(safeFilenameNumber(internal), undefined);
+  assert.equal(safeFilenameNumber(internal.replaceAll('-', '')), undefined);
   assert.equal(documentDay(new Date('2026-12-20T20:00:00Z')), '2026-12-21');
   assert.equal(
     documentFilename({

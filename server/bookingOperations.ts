@@ -205,22 +205,73 @@ export async function bookingOperations(
         range.data.start >= range.data.end)
     )
       fail('Choose a valid availability window.', 422);
-    const rows = await ops.find({ bookingId: { $exists: true } }).toArray();
+    const paging = z
+      .object({ page: z.coerce.number().int().min(1).max(100000).default(1) })
+      .safeParse(req.query);
+    if (!paging.success) return res.sendStatus(400);
+    const offset = (paging.data.page - 1) * 25;
+    const rows = await ops
+      .find(
+        { bookingId: { $exists: true } },
+        { projection: { bookingId: 1, equipment: 1 } },
+      )
+      .toArray();
+    const holds = rows
+      .flatMap((x) =>
+        x.equipment.map((r) => ({ ...r, bookingId: x.bookingId })),
+      )
+      .sort(
+        (a, b) => a.start - b.start || a.bookingId!.localeCompare(b.bookingId!),
+      );
+    const reservations = new Map<string, number>();
+    for (const r of holds)
+      if (r.asset && ['Reserved', 'Prepared'].includes(r.state))
+        reservations.set(r.asset, (reservations.get(r.asset) ?? 0) + 1);
+    const inventory = await assets
+      .find()
+      .sort({ _id: 1 })
+      .skip(offset)
+      .limit(26)
+      .toArray();
     res.json({
-      assets: (await assets.find().toArray()).map((a) => ({
+      more: inventory.length > 25 || holds.length > offset + 25,
+      assets: inventory.slice(0, 25).map((a) => ({
+        reservations: reservations.get(a._id) ?? 0,
         ...a,
         ...(range.success && {
           free: free(
             a,
             localTime(range.data.start) - (a.prep + a.transport) * 60000,
             localTime(range.data.end) + a.transport * 60000,
-            rows.flatMap((x) => x.equipment),
+            holds,
           ),
         }),
       })),
-      reservations: rows.flatMap((x) =>
-        x.equipment.map((r) => ({ ...r, bookingId: x.bookingId })),
-      ),
+      reservations: holds
+        .slice(offset, offset + 25)
+        .map(
+          ({
+            bookingId,
+            name,
+            variant,
+            quantity,
+            state,
+            source,
+            asset,
+            start,
+            end,
+          }) => ({
+            bookingId,
+            name,
+            variant,
+            quantity,
+            state,
+            source,
+            asset,
+            start,
+            end,
+          }),
+        ),
     });
   });
   router.post('/equipment', async (req, res) => {

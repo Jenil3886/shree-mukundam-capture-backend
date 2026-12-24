@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 
 const requireBackend = createRequire(resolve(process.cwd(), 'package.json'));
@@ -19,11 +20,20 @@ const { createApp } = await import(pathToFileURL(resolve('server/app.ts')));
 const { hashPassword } = await import(
   pathToFileURL(resolve('server/password.ts'))
 );
-const { STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS, AUTH_TEST_TLS_DIR } =
-  process.env;
-if (!STUDIO_TEST_CHROME || !AUTH_TEST_FRONTENDS || !AUTH_TEST_TLS_DIR)
+const {
+  STUDIO_TEST_CHROME,
+  AUTH_TEST_FRONTENDS,
+  AUTH_TEST_TLS_DIR,
+  IAM_TEST_MONGODB_URI,
+} = process.env;
+if (
+  !STUDIO_TEST_CHROME ||
+  !AUTH_TEST_FRONTENDS ||
+  !AUTH_TEST_TLS_DIR ||
+  !IAM_TEST_MONGODB_URI
+)
   throw new Error(
-    'Set STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS and AUTH_TEST_TLS_DIR. See AUTHENTICATION-ARCHITECTURE.md.',
+    'Set STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS, AUTH_TEST_TLS_DIR and IAM_TEST_MONGODB_URI. See AUTHENTICATION-ARCHITECTURE.md.',
   );
 const tls = {
   key: await readFile(resolve(AUTH_TEST_TLS_DIR, 'key.pem')),
@@ -35,9 +45,7 @@ server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const port = server.address().port;
 const host = 'https://studio.test:' + port;
-const client = new MongoClient(
-  'mongodb://127.0.0.1:27017/?directConnection=true',
-);
+const client = new MongoClient(IAM_TEST_MONGODB_URI);
 const db = client.db('iam_browser_' + randomUUID().replaceAll('-', ''));
 const email = 'hosted.owner@example.test';
 const password = 'Fixture-password-123!';
@@ -234,9 +242,7 @@ try {
   ]) {
     const response = await second.goto(host + path);
     assert.equal(response.status(), 200, path);
-    await second
-      .getByRole('heading', { name: title, exact: true })
-      .waitFor();
+    await second.getByRole('heading', { name: title, exact: true }).waitFor();
     if (path === '/settings') {
       await second
         .getByRole('link', { name: 'Studio Details', exact: true })
@@ -343,6 +349,8 @@ try {
     title,
     nextPassword,
   ) {
+    const deadline = Date.now() + 5_000;
+    while (!mail.has(recipient) && Date.now() < deadline) await delay(25);
     const token = mail.get(recipient)?.match(/#token=([A-Za-z0-9_-]{43})/)?.[1];
     assert.ok(
       token,
@@ -391,13 +399,24 @@ try {
   const managerContext = await browser.newContext({ ignoreHTTPSErrors: true });
   const manager = await managerContext.newPage();
   manager.setDefaultTimeout(15_000);
+  const managerPassword = 'Fixture-manager-password-123!';
   await setPasswordThroughLink(
     manager,
     managerEmail,
     '/studio/invitations/accept',
-    'Accept invitation',
-    'Fixture-manager-password-123!',
+    'Activate Account',
+    managerPassword,
   );
+  await manager
+    .getByText('Account activated. Sign in with your new password.')
+    .waitFor();
+  assert.equal(
+    (await manager.request.get(host + '/api/workspace/session')).status(),
+    401,
+  );
+  await manager.getByLabel(/Studio email address/i).fill(managerEmail);
+  await manager.getByLabel('Password', { exact: true }).fill(managerPassword);
+  await manager.getByRole('button', { name: 'Sign in', exact: true }).click();
   await manager.getByRole('heading', { name: 'Studio overview' }).waitFor();
   const managerSession = await manager.request.get(
     host + '/api/workspace/session',

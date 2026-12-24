@@ -1,25 +1,66 @@
 # Shree Mukundam Capture API
 
-Use the Node.js version pinned in `.node-version`. Install dependencies in
-each of the three sibling repositories with `npm ci`. In this API repository,
-copy `.env.example` to `.env` and start a local MongoDB replica set.
-Development defaults to loopback port 27017 and the `shree_mukundam` database. Start all three services with:
+## Run locally
+
+Use Node.js 24.24.0. Start your development MongoDB replica set separately
+and keep its existing data directory. Copy `.env.example` to `.env` once.
+Set `MONGODB_URI` to that loopback instance and `MONGODB_DB` to the
+intended existing database. This workspace uses `shree_mukundam` on port
+27017. The previous managed workspace on port 27018 was separate.
+Keep `SITE_ORIGIN=http://localhost:5175` and
+`STUDIO_ORIGIN=http://localhost:5181` for the default browser URLs.
 
 ```sh
-npm run dev:stack
+npm ci
+npm run dev
 ```
 
-Open [Studio](http://localhost:5181/studio/login) or the
-[public portfolio](http://localhost:5175/). The API runs at
-`http://127.0.0.1:3001` and `GET /healthz` checks MongoDB. Each service also
-supports `npm run dev` from its own directory. Vite dev and preview proxy
-relative `/api` requests to the API. Use `localhost` for both browser URLs and
-the configured origin allowlists.
+This runs only Express on port 3001. Run `npm run dev` separately in each
+frontend repository. Both frontends call `http://localhost:3001/api`
+directly. `/livez` checks the HTTP process and `/readyz` and `/healthz` check application readiness and MongoDB.
+Use Ctrl+C in the API terminal to stop Express independently.
+
+For first-owner setup on an empty local database, set `STUDIO_ADMIN_EMAILS`
+to the single approved address. This is an allowlist for setup and preserves
+existing owners. `INITIAL_ADMIN_EMAIL` is for the hosted setup invitation flow.
+Configure `SMTP_URL` and `SMTP_FROM` to use SMTP. To test locally without
+sending email, explicitly set `SHREE_DEV_MAIL_DIR` to a private absolute path
+whose parent exists. The backend writes the messages to that directory.
+Treat the captured links as credentials and keep the directory out of Git.
+Cloudinary settings remain optional for uploads.
 
 See the [authentication and API architecture](AUTHENTICATION-ARCHITECTURE.md)
-for local configuration, diagnostics and security boundaries. Use the
-[first-party Studio deployment guide](RENDER-SAME-ORIGIN.md) for Render build,
-environment and rollback settings.
+and [first-party hosted deployment guide](RENDER-SAME-ORIGIN.md). The
+[operations runbook](OPERATIONS.md) covers backups, recovery, monitoring,
+credential rotation, and release checks.
+
+## Environment modes
+
+`npm run dev` reads `NODE_ENV` from the backend environment. Set it to
+`development`, `production`, or `test` and restart the same command. Node
+loads `.env` when present. An already exported variable takes precedence,
+including an explicitly empty value. For example, `NODE_ENV=production npm run dev`
+temporarily overrides the file. The hosted `npm start` command still pins
+production. The test scripts explicitly select test mode.
+
+`MONGODB_URI`, `MONGODB_DB`, `SITE_ORIGIN` and `STUDIO_ORIGIN` are explicit
+in every mode. SMTP and Cloudinary continue to use the configured values.
+Development and test only accept a loopback MongoDB target. To verify production
+locally, explicitly select a disposable MongoDB replica set and database,
+HTTPS localhost browser origins, and a trusted certificate. Express still
+listens on HTTP and expects HTTPS termination in front of it, as on the hosted
+service. Use a localhost SMTPS or STARTTLS fixture with a trusted certificate
+for mail verification. Leave the production service credentials out of the
+local test environment. The private file mailbox is available in development and test. See
+[document runtime setup](DOCUMENT-RUNTIME.md) for PDF generation in both modes. Production uses Secure session cookies,
+exact CORS and request-origin checks, and the existing quotation issuance gates.
+
+To run targeted backend tests with the same isolation check as `npm test`,
+set `IAM_TEST_MONGODB_URI` to your disposable loopback replica set and run:
+
+```sh
+NODE_ENV=test node --import tsx --import ./tests/localEnvironment.ts --test tests/environment.test.ts
+```
 
 ## Local sample packages
 
@@ -30,66 +71,15 @@ publishing require the quotation PDF runtime. The public portfolio reads
 API to suppress Public variants from the catalogue, direct Public links and category
 PDFs. Explicit Link-only shares remain available until withdrawn.
 
-For local end-to-end verification, start a separate loopback MongoDB replica set
-and choose a database whose name starts with `shree_packages_local` or
-`shree_packages_test`. Package mode enables the existing local PDF renderer and
-structured estimate workflow for that database. The normal development database is
-separate. Put the artifact directory outside any frontend's static root.
-
-```sh
-export SHREE_PACKAGES_LOCAL_MONGO_URI='mongodb://127.0.0.1:27153/?replicaSet=shreePackagesIntegration'
-export SHREE_PACKAGES_LOCAL_MONGO_DB=shree_packages_local_review
-export QUOTATION_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-export QUOTATION_STORAGE_DIR='/private/tmp/shree-review-package-pdfs'
-
-# Use separate ports when the regular development stack is running.
-SHREE_PACKAGE_API_PORT=3017 SHREE_PACKAGE_STUDIO_PORT=5191 SHREE_PACKAGE_SITE_PORT=5193 \
-  npm run dev:stack -- --packages
-```
-
-Use the actual replica-set name and Chrome executable for your machine. If the port
-overrides are omitted, the launcher uses 3001 for the API, 5181 for Studio, and 5175
-for the website. It aligns both Vite proxies and backend origins automatically.
-The isolated launcher leaves Cloudinary and SMTP disconnected. The browser integration
-test provisions a disposable Owner and quotation configuration on the loopback replica
-set and removes its fixture database when finished.
-
-```sh
-IAM_TEST_MONGODB_URI="$SHREE_PACKAGES_LOCAL_MONGO_URI" \
-STUDIO_TEST_ROOT="$(cd ../shree-mukundam-studio && pwd)" \
-STUDIO_TEST_CHROME="$QUOTATION_CHROME" \
-SAMPLE_PACKAGE_ARTIFACTS="$(pwd)/../output/sample-packages-integration" \
-  node --import tsx --test tests/samplePackages.test.ts
-```
-
-Build both frontends with `VITE_API_BASE_URL=/api npm run build` before running
-the browser integration test. On a fresh isolated development database, provision
-a synthetic Owner using the command below from the API repository. It inserts into
-the example loopback database only and stops if users already exist. Store the
-generated password privately for that local workspace.
-
-```sh
-node --import tsx --input-type=module <<'JS'
-import { randomUUID } from 'node:crypto';
-import { MongoClient } from 'mongodb';
-import { hashPassword } from './server/password.ts';
-
-const mongo = await MongoClient.connect('mongodb://127.0.0.1:27153/?directConnection=true');
-try {
-  const users = mongo.db('shree_packages_local_review').collection('users');
-  if (await users.countDocuments({})) throw new Error('The isolated workspace already has users.');
-  const email = 'packages-owner@example.test';
-  const password = randomUUID() + 'Aa1!';
-  await users.insertOne({
-    _id: email, emailNormalized: email, role: 'owner', revision: 1,
-    passwordHash: await hashPassword(password), createdAt: new Date(),
-  });
-  console.log({ email, password });
-} finally {
-  await mongo.close();
-}
-JS
-```
+For manual package verification, use a disposable local MongoDB database
+with `MONGODB_URI` and `MONGODB_DB`. Enable
+`STUDIO_STRUCTURED_ESTIMATES=true` for estimate conversion, and install
+Chrome or Chromium. The backend ships the document assets and discovers the
+browser by default. See [document runtime setup](DOCUMENT-RUNTIME.md).
+Start the applications independently. For the browser integration fixture,
+build the frontends using `VITE_API_BASE_URL=/api npm run build` and supply
+`IAM_TEST_MONGODB_URI`, `STUDIO_TEST_ROOT` and `STUDIO_TEST_CHROME` to
+`NODE_ENV=test node --import tsx --import ./tests/localEnvironment.ts --test tests/samplePackages.test.ts`.
 
 Before local publication, approve a synthetic quotation configuration in Studio
 with a contact and tax wording. Use clearly labeled sample prices and scope.
@@ -97,9 +87,9 @@ with a contact and tax wording. Use clearly labeled sample prices and scope.
 ## Studio setup and accounts
 
 The Studio sign-in page calls `GET /api/workspace/access/bootstrap-status`.
-An empty `users` collection shows **Set up your Studio**. Submit the approved
+An eligible empty workspace shows **Set up your Studio**. Submit the approved
 email and follow the link to set and confirm a password. The link expires after
-20 minutes. The server creates the first Owner, invalidates all remaining setup
+30 minutes. The server creates the first Owner, invalidates all remaining setup
 links, and starts a normal session in a single transaction. Once any user
 exists, Studio shows password sign-in instead. Use **Forgot password?** for
 recovery and **Team & Access** to invite additional members.
