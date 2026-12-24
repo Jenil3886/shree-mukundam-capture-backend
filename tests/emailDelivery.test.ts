@@ -9,9 +9,12 @@ const env = {
   EMAIL_FROM: 'studio@example.test',
 };
 
-test('Brevo verification is an authenticated GET that never sends mail or follows redirects', async () => {
+test('Brevo verification uses only transactional permissions and never sends mail or follows redirects', async () => {
   const mail = emailDelivery(env, true, (async (url, init) => {
-    assert.equal(url, 'https://api.brevo.com/v3/account');
+    assert.equal(
+      url,
+      'https://api.brevo.com/v3/smtp/statistics/aggregatedReport?days=1',
+    );
     assert.equal(init?.method, 'GET');
     assert.equal(init?.body, undefined);
     assert.equal(init?.redirect, 'error');

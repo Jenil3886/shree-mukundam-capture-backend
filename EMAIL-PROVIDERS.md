@@ -14,6 +14,16 @@ templates. Existing Studio link generation and authorization are unchanged.
 
 ## Live findings on December 24, 2026
 
+The findings below initially concerned `shree_capture`. The Owner subsequently
+changed the saved production database to `shree_capture_api` and explicitly
+confirmed keeping that choice. The active database now reports
+`setupRequired:true`; the Owner must complete initial setup manually after email
+delivery works. No database selector or account/password was changed by the agent.
+Brevo activation was separately approved and `EMAIL_PROVIDER=brevo` is now saved.
+The initial `/account` verification returned 403 with a transactional-only key;
+verification now uses the one-day transactional statistics endpoint so no Account
+permission is required.
+
 - Intended production database confirmed by the Owner: `shree_capture`.
 - Render's saved MongoDB configuration and the existing Compass connection
   resolve to the same Atlas cluster. A fresh read-only `{}` query against
@@ -35,7 +45,7 @@ templates. Existing Studio link generation and authorization are unchanged.
 - Recovery verifies the transport before checking account eligibility. Its 503
   therefore does not establish that an Owner exists or is recovery-eligible.
 
-Brevo fixes the transport path, **not the missing-account blocker**. After email
+Brevo fixes the transport path and does not create accounts. After email
 verification, recovery for an absent account intentionally returns a generic
 accepted response without sending a reset. Establish the existing Owner's
 account history through separately authorized investigation before approving
@@ -54,7 +64,9 @@ any account remediation. No production account changes were made here.
    email; it was not performed by the implementation agent.
 4. Under **SMTP & API → API keys**, generate a dedicated backend API key (not an
    SMTP key). Use the minimum permissions supporting transactional email send
-   and the read-only `GET /v3/account` verification. If Brevo requires authorized
+   only. The non-sending verification uses the same transactional scope. Choose
+   Restricted access: Transactional email = All; other resources = None. Brevo
+   currently requires All for transactional sending. No Account permission is needed. If Brevo requires authorized
    IPs, authorize the backend's actual Render outbound IPs without disabling
    existing account security. Do not paste the key into chat or either frontend.
 5. Enter the key directly in **shree-capture-api → Environment** using Render's
@@ -65,7 +77,7 @@ Official references:
 - <https://developers.brevo.com/reference/quickstart-reference>
 - <https://developers.brevo.com/docs/getting-started-with-senders-and-domains>
 - <https://help.brevo.com/hc/en-us/articles/208836149-Create-a-new-sender-From-name-and-From-email>
-- <https://developers.brevo.com/reference/get-account>
+- <https://developers.brevo.com/reference/get-aggregated-smtp-report>
 - <https://developers.brevo.com/reference/send-transac-email>
 
 ## Exact Render changes, after approval
@@ -98,7 +110,7 @@ Health check remains `/healthz`. No new service, disk, paid plan or scheduler.
    deployment and environment activation; verify the deployed commit and saved
    environment selection without revealing the key.
 3. The Owner-only **System Health → Email → Verify** action performs only an
-   authenticated HTTPS `GET https://api.brevo.com/v3/account`. It does not send
+   authenticated HTTPS `GET https://api.brevo.com/v3/smtp/statistics/aggregatedReport?days=1`. It does not send
    email. The existing cooldown, Owner authorization and no-store responses
    remain. Page loads do not call the provider. A successful check verifies API
    authentication, not sender approval, quota, inbox delivery or account existence.
@@ -152,5 +164,7 @@ disclosed Gmail app password privately; its value is not reproduced here.
 - Full Studio browser suite: 34 passed, zero failed, zero skipped. The added
   recovery 503 case confirms the button re-enables, the email remains and
   “Sending link…” disappears before a successful synthetic retry.
-- No live Brevo API call, sender creation, real test email, password reset or
-  account mutation was performed. Production recovery remains blocked.
+- Local provider tests made no live API calls. Subsequent approved production
+  activation and delivery attempts are recorded separately in
+  `../output/production-release/BREVO-ACTIVATION.md`. No password reset or
+  account mutation was performed by the agent. Initial setup remains user-controlled.

@@ -53,7 +53,7 @@ export function emailDelivery(
           );
         }
         if (!body) {
-          // Account details contain private fields. Never retain or log them.
+          // Verification data is not needed. Never retain or log provider statistics.
           await response.body?.cancel();
           return;
         }
@@ -74,7 +74,7 @@ export function emailDelivery(
     return {
       provider,
       // Authenticated read-only request: this does not send a message or prove delivery.
-      verify: () => call('account'),
+      verify: () => call('smtp/statistics/aggregatedReport?days=1'),
       async send(email: string, subject: string, text: string) {
         await call('smtp/email', {
           sender: { email: from, name },
