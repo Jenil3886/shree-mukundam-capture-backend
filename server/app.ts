@@ -55,6 +55,8 @@ export async function createApp({
   backupOptions,
   storageThresholds,
   verifySmtp,
+  verifyEmail,
+  emailProvider,
   frontendErrorReporting = false,
 }: {
   db: Db;
@@ -69,6 +71,8 @@ export async function createApp({
   backupStatusFile?: string;
   backupOptions?: BackupConfig;
   verifySmtp?: () => Promise<unknown>;
+  verifyEmail?: () => Promise<unknown>;
+  emailProvider?: string;
   storageThresholds?: { warning: number; critical: number };
   frontendErrorReporting?: boolean;
 }) {
@@ -155,10 +159,11 @@ export async function createApp({
     ...storageThresholds,
     backupSummary: backupOptions ? backups.summary : undefined,
     checks: {
-      email: verifySmtp,
+      email: verifyEmail ?? verifySmtp,
       cloudinary: storage?.verify,
     },
     email: Boolean(workspaceAccess.mail),
+    emailProvider,
     cloudinary: Boolean(storage),
     renderer: Boolean(quotationRuntime),
     documentDirectory: quotationRuntime?.storageDirectory,

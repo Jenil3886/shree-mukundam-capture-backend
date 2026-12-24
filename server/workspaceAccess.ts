@@ -29,6 +29,9 @@ export interface WorkspaceAccessOptions {
 type Purpose = 'setup' | 'reset';
 const smtpErrorCodes = new Set([
   'EAUTH',
+  'ERATELIMIT',
+  'EPROVIDER',
+  'ERESPONSE',
   'ECONNECTION',
   'ECONNREFUSED',
   'ECONNRESET',
@@ -366,7 +369,10 @@ export function workspaceAccessRoutes(
         `${action} · Shree Capture`,
         `${action}:\n\n${link.href}\n\nThis link expires after ${linkLifetimeMinutes} minutes and can be used once. If you did not request it, you can ignore this email.`,
       );
-      serviceLog('info', 'email.access.smtp-accepted', { requestId, purpose });
+      serviceLog('info', 'email.access.provider-accepted', {
+        requestId,
+        purpose,
+      });
       if (account)
         await workspaceAudit.insertOne({
           action: 'auth.reset-request',
@@ -377,7 +383,7 @@ export function workspaceAccessRoutes(
         });
       return 'accepted';
     } catch (error) {
-      logSmtpFailure(requestId, purpose, 'smtp-send-failed', error);
+      logEmailFailure(requestId, purpose, 'provider-send-failed', error);
       if (account)
         await workspaceAudit.insertOne({
           action: 'auth.reset-request',
@@ -492,7 +498,7 @@ export function workspaceAccessRoutes(
       try {
         await mail.verify();
       } catch (error) {
-        logSmtpFailure(requestId, purpose, 'smtp-verify-failed', error);
+        logEmailFailure(requestId, purpose, 'provider-verify-failed', error);
         res.status(503).json(unavailable);
         return;
       }
@@ -664,7 +670,7 @@ function digest(token: string) {
   return createHash('sha256').update(token).digest('hex');
 }
 
-function logSmtpFailure(
+function logEmailFailure(
   requestId: string,
   purpose: Purpose,
   event: string,

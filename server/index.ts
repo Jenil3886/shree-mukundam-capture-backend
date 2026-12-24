@@ -1,14 +1,13 @@
 import { backupConfig } from './backupManagement.js';
 import { prepareQuotationRuntime } from './quotationArtifacts.js';
 import { environmentMode, isLoopbackMongoUri } from './environment.js';
-import { studioEmail } from './invitation.js';
+import { emailDelivery } from './emailDelivery.js';
 import { randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { writeSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { MongoClient } from 'mongodb';
-import nodemailer from 'nodemailer';
 import { createApp } from './app.js';
 import { errorDetails, serviceLog, serviceLogLine } from './serviceLog.js';
 import { cloudinaryStorage } from './services/cloudinary.js';
@@ -137,45 +136,13 @@ if (sameSite === 'none' && !production) {
   );
 }
 
-let smtpUrl: URL | undefined;
-try {
-  smtpUrl = env.SMTP_URL ? new URL(env.SMTP_URL) : undefined;
-} catch {
-  throw new ConfigurationError(
-    'SMTP_URL must be a valid smtp:// or smtps:// URL.',
-  );
-}
-if (smtpUrl && !['smtp:', 'smtps:'].includes(smtpUrl.protocol)) {
-  throw new ConfigurationError('SMTP_URL must use smtp:// or smtps://.');
-}
-function smtpCredential(value: string) {
+const delivery = (() => {
   try {
-    return decodeURIComponent(value);
-  } catch {
-    throw new ConfigurationError(
-      'SMTP_URL contains an invalid percent-encoded credential.',
-    );
+    return emailDelivery(env, production);
+  } catch (error) {
+    throw new ConfigurationError((error as Error).message);
   }
-}
-const smtpOptions = smtpUrl
-  ? {
-      host: smtpUrl.hostname,
-      port: Number(smtpUrl.port || (smtpUrl.protocol === 'smtps:' ? 465 : 587)),
-      secure: smtpUrl.protocol === 'smtps:',
-      requireTLS: production && smtpUrl.protocol === 'smtp:',
-      auth: smtpUrl.username
-        ? {
-            user: smtpCredential(smtpUrl.username),
-            pass: smtpCredential(smtpUrl.password),
-          }
-        : undefined,
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 20000,
-    }
-  : undefined;
-const smtp = smtpOptions ? nodemailer.createTransport(smtpOptions) : undefined;
-const emailFrom = env.SMTP_FROM?.trim();
+})();
 const adminEmails = new Set(
   (env.STUDIO_ADMIN_EMAILS ?? '')
     .split(',')
@@ -211,8 +178,7 @@ const localMailbox = mailboxDirectory
   ? localAccessMailbox(mailboxDirectory)
   : undefined;
 if (!storage) serviceLog('info', 'photos.storage.unconfigured', {});
-if (!localMailbox && (!smtp || !emailFrom))
-  serviceLog('info', 'email.unconfigured', {});
+if (!localMailbox && !delivery) serviceLog('info', 'email.unconfigured', {});
 
 const client = createMongoClient();
 function createMongoClient() {
@@ -352,24 +318,7 @@ async function initialize() {
       workspaceAccess: {
         adminEmails,
         initialAdminEmail,
-        mail:
-          localMailbox ??
-          (smtp && emailFrom
-            ? {
-                verify: () => smtp.verify(),
-                async send(email, subject, text) {
-                  const result = await smtp.sendMail({
-                    from: emailFrom,
-                    to: email,
-                    subject,
-                    text,
-                    html: studioEmail(subject, text),
-                  });
-                  if (!result.accepted.length)
-                    throw new Error('SMTP did not accept the recipient.');
-                },
-              }
-            : undefined),
+        mail: localMailbox ?? delivery,
       },
       auth: {
         origin,
@@ -380,21 +329,13 @@ async function initialize() {
       storage,
       trustProxy,
       quotationRuntime,
-      verifySmtp:
-        !localMailbox &&
-        emailFrom &&
-        smtpOptions?.auth?.user &&
-        smtpOptions.auth.pass
-          ? () =>
-              nodemailer
-                .createTransport({
-                  ...smtpOptions,
-                  forceAuth: true,
-                  requireTLS: !smtpOptions.secure,
-                  socketTimeout: 10000,
-                })
-                .verify()
+      verifyEmail:
+        !localMailbox && delivery
+          ? delivery.provider === 'brevo'
+            ? delivery.verify
+            : delivery.verifyHealth
           : undefined,
+      emailProvider: localMailbox ? 'local' : delivery?.provider,
       storageThresholds: { warning, critical },
       backupStatusFile,
       backupOptions: backupConfig(env),

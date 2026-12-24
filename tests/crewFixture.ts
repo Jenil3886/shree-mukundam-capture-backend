@@ -49,6 +49,8 @@ export async function fixture(
     Parameters<typeof createApp>[0],
     | 'backupOptions'
     | 'verifySmtp'
+    | 'verifyEmail'
+    | 'emailProvider'
     | 'backupStatusFile'
     | 'frontendErrorReporting'
     | 'storage'

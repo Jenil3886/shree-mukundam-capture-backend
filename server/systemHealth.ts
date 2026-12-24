@@ -132,6 +132,7 @@ export function systemHealth(
     warning?: number;
     critical?: number;
     email: boolean;
+    emailProvider?: string;
     checks?: Partial<Record<'email' | 'cloudinary', () => Promise<unknown>>>;
     cloudinary: boolean;
     renderer: boolean;
@@ -260,7 +261,9 @@ export function systemHealth(
           checkedAt: new Date().toISOString(),
         });
       } catch (error) {
-        const code = (error as { http_code?: number })?.http_code;
+        const code =
+          (error as { http_code?: number; responseCode?: number })?.http_code ??
+          (error as { responseCode?: number })?.responseCode;
         observed.set(name, {
           status: code === 429 || code === 420 ? 'degraded' : 'unavailable',
           checkedAt: new Date().toISOString(),
@@ -294,6 +297,7 @@ export function systemHealth(
           mongo,
           email: {
             ...service('email'),
+            provider: options.emailProvider,
             canVerify: Boolean(options.checks?.email),
           },
           cloudinary: {

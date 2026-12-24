@@ -5,8 +5,7 @@
 Use Node.js 24.24.0. Start your development MongoDB replica set separately
 and keep its existing data directory. Copy `.env.example` to `.env` once.
 Set `MONGODB_URI` to that loopback instance and `MONGODB_DB` to the
-intended existing database. This workspace uses `shree_mukundam` on port
-27017. The previous managed workspace on port 27018 was separate.
+intended existing database. This workspace uses `shree_mukundam` on port 27017. The previous managed workspace on port 27018 was separate.
 Keep `SITE_ORIGIN=http://localhost:5175` and
 `STUDIO_ORIGIN=http://localhost:5181` for the default browser URLs.
 
@@ -23,7 +22,7 @@ Use Ctrl+C in the API terminal to stop Express independently.
 For first-owner setup on an empty local database, set `STUDIO_ADMIN_EMAILS`
 to the single approved address. This is an allowlist for setup and preserves
 existing owners. `INITIAL_ADMIN_EMAIL` is for the hosted setup invitation flow.
-Configure `SMTP_URL` and `SMTP_FROM` to use SMTP. To test locally without
+Email delivery supports SMTP (the default) and a backend-only Brevo HTTPS API provider. See [EMAIL-PROVIDERS.md](EMAIL-PROVIDERS.md) for setup, approval gates, production findings and verification. Configure `EMAIL_PROVIDER=smtp`, `SMTP_URL` and `SMTP_FROM` to use SMTP. To test locally without
 sending email, explicitly set `SHREE_DEV_MAIL_DIR` to a private absolute path
 whose parent exists. The backend writes the messages to that directory.
 Treat the captured links as credentials and keep the directory out of Git.

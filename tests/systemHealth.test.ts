@@ -132,7 +132,8 @@ test(
       }),
       undefined,
       {
-        async verifySmtp() {
+        emailProvider: 'brevo',
+        async verifyEmail() {
           calls.push('email');
           return true;
         },
@@ -179,6 +180,7 @@ test(
     assert.equal((await f.call(path, { provider: 'other' })).status, 400);
     const initial = (await (await f.call('system-health')).json()).services;
     assert.equal(initial.email.status, 'unverified');
+    assert.equal(initial.email.provider, 'brevo');
     assert.equal(initial.cloudinary.status, 'unverified');
     assert.equal(initial.documents.archive.count, 1);
     assert.equal(initial.documents.archive.bytes, 12345);
