@@ -1,3 +1,4 @@
+import { environmentMode, isProduction } from './environment.js';
 import type { createClientEnquiryPilot } from './clientEnquiryPilot.js';
 import { issueInvitation } from './invitation.js';
 import { samplePackageRoutes } from './samplePackageRoutes.js';
@@ -8,10 +9,7 @@ import {
   ensureQuotationIndexes,
   quotationService,
 } from './quotationService.js';
-import {
-  localQuotationRuntime,
-  type QuotationRuntime,
-} from './quotationArtifacts.js';
+import type { QuotationRuntime } from './quotationArtifacts.js';
 import {
   publicQuotationRoutes,
   staffQuotationRoutes,
@@ -53,7 +51,7 @@ export async function createApp({
   clientEnquiryPilot,
   clientEnquiryCandidate = false,
   clientEnquiryEpoch,
-  quotationRuntime = localQuotationRuntime(),
+  quotationRuntime,
 }: {
   db: Db;
   auth: WorkspaceAuthOptions;
@@ -68,7 +66,7 @@ export async function createApp({
 }) {
   const app = express();
   const logLocalRequests =
-    process.env.NODE_ENV === 'development' &&
+    environmentMode() === 'development' &&
     process.env.SHREE_DEV_REQUEST_LOG === '1';
   const collections = studioCollections(db);
   if (
@@ -137,8 +135,7 @@ export async function createApp({
   const migrated = await migrateStudioUsers(db, collections);
   await migrateInvitationBindings(collections);
   if (migrated) console.info('Studio accounts migrated:', migrated);
-  if (process.env.NODE_ENV !== 'production')
-    await seedPhotoPlacements(collections.photos);
+  if (!isProduction()) await seedPhotoPlacements(collections.photos);
   if (workspaceAccess.initialAdminEmail) {
     const initialize = () =>
       issueInvitation(
@@ -230,12 +227,12 @@ export async function createApp({
       quotationRuntime,
     );
     const staff = staffQuotationRoutes(quotations, quotationRuntime);
-    if (process.env.NODE_ENV !== 'production')
+    if (!isProduction())
       staff.use(
         '/operations',
         await bookingOperations(db, collections, quotations, quotationRuntime),
       );
-    if (process.env.NODE_ENV !== 'production') {
+    if (!isProduction()) {
       await addReviewIndex(db);
       staff.use(
         '/historical/review',

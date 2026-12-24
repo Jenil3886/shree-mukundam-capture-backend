@@ -1,0 +1,12 @@
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!server/
+!server/**
+!assets/
+!assets/documents/
+!assets/documents/**
+!scripts/
+!scripts/copy-document-assets.mjs
+!Dockerfile.documents

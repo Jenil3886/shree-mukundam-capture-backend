@@ -1,3 +1,4 @@
+import { isProduction } from '../server/environment.ts';
 import process from 'node:process';
 import console from 'node:console';
 import { MongoClient } from 'mongodb';
@@ -7,7 +8,7 @@ const name = process.env.STAGING_REVIEW_DB || '';
 if (
   !/^mongodb:\/\/127\.0\.0\.1:37\d{3}\/\?replicaSet=\w+$/.test(uri) ||
   !/^(crew_test_|staging_test_)\w+$/.test(name) ||
-  process.env.NODE_ENV === 'production'
+  isProduction()
 )
   throw Error('Isolated test database only');
 const client = new MongoClient(uri);

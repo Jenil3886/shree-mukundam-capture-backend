@@ -4,16 +4,15 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "NODE_ENV=development node --env-file-if-exists=.env --watch --import tsx server/index.ts",
-    "dev:stack": "node scripts/dev-stack.mjs",
+    "dev": "node --env-file-if-exists=.env --import tsx server/index.ts",
     "start": "NODE_ENV=production node --env-file-if-exists=.env build/server/index.js",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-document-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
-    "test": "node --import tsx --test tests/*.test.ts",
-    "test:auth-browser": "node --import tsx scripts/verify-auth-browser.mjs"
+    "test": "NODE_ENV=test node --import tsx --import ./tests/localEnvironment.ts --test tests/*.test.ts",
+    "test:auth-browser": "NODE_ENV=test node --import tsx --import ./tests/localEnvironment.ts scripts/verify-auth-browser.mjs"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",

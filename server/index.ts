@@ -1,3 +1,5 @@
+import { prepareQuotationRuntime } from './quotationArtifacts.js';
+import { environmentMode, isLoopbackMongoUri } from './environment.js';
 import { studioEmail } from './invitation.js';
 import { randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
@@ -14,22 +16,24 @@ import { cloudinaryStorage } from './services/cloudinary.js';
 import { isValidEmail, normalizeEmail } from './password.js';
 import { localAccessMailbox } from './localAccessMailbox.js';
 
-// Let fatal exceptions terminate the process so the supervisor can replace it.
+// Let fatal exceptions terminate the process without swallowing the failure.
 process.on('uncaughtExceptionMonitor', (error, origin) => {
   serviceLog('error', 'process.fatal', { origin, ...errorDetails(error) });
 });
 
 const env = process.env;
-const production = env.NODE_ENV === 'production';
+const mode = environmentMode();
+const production = mode === 'production';
 
-function required(name: string, developmentFallback?: string) {
-  const value = env[name]?.trim() || developmentFallback;
-  if (!value) throw new Error(`${name} is required in production.`);
+function required(name: string) {
+  const value = env[name]?.trim();
+  if (!value)
+    throw new Error(`${name} is required. Set it in the backend environment.`);
   return value;
 }
 
-function configuredOrigin(name: string, fallback?: string) {
-  const value = required(name, fallback);
+function configuredOrigin(name: string) {
+  const value = required(name);
   let url: URL;
   try {
     url = new URL(value);
@@ -52,67 +56,27 @@ function configuredOrigin(name: string, fallback?: string) {
   return url.origin;
 }
 
-const origin = configuredOrigin(
-  'SITE_ORIGIN',
-  production ? undefined : 'http://localhost:5175',
-);
-const studioOrigin = configuredOrigin(
-  'STUDIO_ORIGIN',
-  production ? undefined : 'http://localhost:5181',
-);
+const origin = configuredOrigin('SITE_ORIGIN');
+const studioOrigin = configuredOrigin('STUDIO_ORIGIN');
 if (env.STUDIO_APP_URL && configuredOrigin('STUDIO_APP_URL') !== studioOrigin)
   throw new Error('STUDIO_APP_URL must match STUDIO_ORIGIN.');
-if (env.INITIAL_ADMIN_EMAIL && !env.STUDIO_APP_URL)
+const initialAdminEmail = production ? env.INITIAL_ADMIN_EMAIL : undefined;
+if (initialAdminEmail && !env.STUDIO_APP_URL)
   throw new Error('Set STUDIO_APP_URL before owner initialization.');
-// Development ignores hosted database credentials. The package stack can opt into a separate loopback database.
-const packageMongoUri = production
-  ? undefined
-  : env.SHREE_PACKAGES_LOCAL_MONGO_URI || undefined;
-const packageDatabase = production
-  ? undefined
-  : env.SHREE_PACKAGES_LOCAL_MONGO_DB || undefined;
-if (
-  (packageMongoUri || packageDatabase) &&
-  (!/^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+\/(?:\?[^#]*)?$/.test(
-    packageMongoUri ?? '',
-  ) ||
-    !/^shree_packages_(?:local|test)(?:_[a-z0-9]+)?$/.test(
-      packageDatabase ?? '',
-    ))
-) {
-  throw new Error(
-    'Use a dedicated loopback MongoDB database for local packages.',
-  );
-}
-const managedMongoPort = production
-  ? undefined
-  : env.SHREE_DEV_MONGO_PORT || undefined;
-if (
-  managedMongoPort !== undefined &&
-  (!/^\d+$/.test(managedMongoPort) ||
-    Number(managedMongoPort) < 1 ||
-    Number(managedMongoPort) > 65535 ||
-    packageMongoUri)
-)
-  throw new Error('Invalid managed local MongoDB port.');
-const mongoUri = production
-  ? required('MONGODB_URI')
-  : (packageMongoUri ??
-    'mongodb://127.0.0.1:' +
-      (managedMongoPort ?? '27017') +
-      '/?directConnection=true');
-const databaseName = production
-  ? required('MONGODB_DB')
-  : (packageDatabase ??
-    (managedMongoPort ? 'shree_local_development' : 'shree_mukundam'));
+const mongoUri = required('MONGODB_URI');
+const databaseName = required('MONGODB_DB');
 if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
   throw new Error('MONGODB_URI must use mongodb:// or mongodb+srv://.');
 }
+if (!production && !isLoopbackMongoUri(mongoUri))
+  throw new Error(
+    'Development and test MONGODB_URI must target a single loopback MongoDB instance.',
+  );
 const port = Number(env.PORT ?? 3001);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PORT must be an integer from 1 to 65535.');
 }
-const host = env.HOST?.trim() || '0.0.0.0';
+const host = env.HOST?.trim() || (production ? '0.0.0.0' : '127.0.0.1');
 const trustProxy = Number(env.TRUST_PROXY_HOPS ?? (production ? 1 : 0));
 if (!Number.isSafeInteger(trustProxy) || trustProxy < 0) {
   throw new Error('TRUST_PROXY_HOPS must be a non-negative integer.');
@@ -135,26 +99,23 @@ try {
 if (smtpUrl && !['smtp:', 'smtps:'].includes(smtpUrl.protocol)) {
   throw new Error('SMTP_URL must use smtp:// or smtps://.');
 }
-const smtp =
-  !packageDatabase && smtpUrl
-    ? nodemailer.createTransport({
-        host: smtpUrl.hostname,
-        port: Number(
-          smtpUrl.port || (smtpUrl.protocol === 'smtps:' ? 465 : 587),
-        ),
-        secure: smtpUrl.protocol === 'smtps:',
-        requireTLS: production && smtpUrl.protocol === 'smtp:',
-        auth: smtpUrl.username
-          ? {
-              user: decodeURIComponent(smtpUrl.username),
-              pass: decodeURIComponent(smtpUrl.password),
-            }
-          : undefined,
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 20000,
-      })
-    : undefined;
+const smtp = smtpUrl
+  ? nodemailer.createTransport({
+      host: smtpUrl.hostname,
+      port: Number(smtpUrl.port || (smtpUrl.protocol === 'smtps:' ? 465 : 587)),
+      secure: smtpUrl.protocol === 'smtps:',
+      requireTLS: production && smtpUrl.protocol === 'smtp:',
+      auth: smtpUrl.username
+        ? {
+            user: decodeURIComponent(smtpUrl.username),
+            pass: decodeURIComponent(smtpUrl.password),
+          }
+        : undefined,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000,
+    })
+  : undefined;
 const emailFrom = env.SMTP_FROM?.trim();
 const adminEmails = new Set(
   (env.STUDIO_ADMIN_EMAILS ?? '')
@@ -166,7 +127,6 @@ if ([...adminEmails].some((email) => !isValidEmail(email))) {
   throw new Error('STUDIO_ADMIN_EMAILS must contain valid email addresses.');
 }
 const storage =
-  !packageDatabase &&
   env.CLOUDINARY_CLOUD_NAME &&
   env.CLOUDINARY_API_KEY &&
   env.CLOUDINARY_API_SECRET
@@ -181,11 +141,10 @@ const mailboxDirectory = env.SHREE_DEV_MAIL_DIR?.trim();
 if (
   mailboxDirectory &&
   (production ||
-    !managedMongoPort ||
     !['localhost', '127.0.0.1'].includes(new URL(studioOrigin).hostname))
 )
   throw new Error(
-    'Local access mail requires the managed development database and a loopback Studio origin.',
+    'Local access mail requires development or test mode and a loopback Studio origin.',
   );
 const localMailbox = mailboxDirectory
   ? localAccessMailbox(mailboxDirectory)
@@ -206,7 +165,6 @@ if (hostedFrontends && sameSite !== 'lax') {
   throw new Error('Hosted Studio requires SESSION_COOKIE_SAME_SITE=lax.');
 }
 const client = new MongoClient(mongoUri, {
-  ...(!production && { directConnection: true }),
   serverSelectionTimeoutMS: 5_000,
   connectTimeoutMS: 5_000,
   maxPoolSize: 20,
@@ -336,13 +294,26 @@ async function initialize() {
         throw new Error('Studio requires a writable MongoDB replica set.');
     }
 
+    phase = 'quotation.check';
+    const quotationRuntime = await prepareQuotationRuntime({
+      origin: production ? studioOrigin : 'http://localhost:' + port,
+      production,
+      storageDirectory: env.QUOTATION_STORAGE_DIR?.trim() || undefined,
+      browserOverride: env.QUOTATION_CHROME?.trim() || undefined,
+      publicDirectories: hostedFrontends && Object.values(hostedFrontends),
+    });
+    serviceLog('info', 'quotation.readiness', {
+      status: quotationRuntime ? 'ready' : 'disabled',
+      renderer: quotationRuntime?.renderer.version,
+    });
+
     phase = 'app.initialize';
     await localMailbox?.verify();
     app = await createApp({
       db: client.db(databaseName),
       workspaceAccess: {
         adminEmails,
-        initialAdminEmail: env.INITIAL_ADMIN_EMAIL,
+        initialAdminEmail,
         mail:
           localMailbox ??
           (smtp && emailFrom
@@ -371,12 +342,14 @@ async function initialize() {
       storage,
       trustProxy,
       hostedFrontends,
+      quotationRuntime,
     });
     if (startup.signal.aborted) {
       app.emit('shutdown');
       return;
     }
     serviceLog('info', 'service.ready', {
+      mode,
       durationMs: Math.round(performance.now() - started),
       rssMiB: Math.round(process.memoryUsage.rss() / 1024 ** 2),
     });
@@ -385,6 +358,10 @@ async function initialize() {
     serviceLog('error', 'service.startup.failure', {
       phase,
       ...errorDetails(error),
+      ...(!production &&
+        phase.startsWith('mongo.') && {
+          hint: 'Start the writable local MongoDB replica set configured in MONGODB_URI, then rerun npm run dev.',
+        }),
       durationMs: Math.round(performance.now() - started),
     });
     stop('startup-error', 1);

@@ -1,15 +1,18 @@
 import { execFile } from 'node:child_process';
 import {
+  access,
   link,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join, relative, sep } from 'node:path';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { checksum, type IssuedContent } from './quotationContent.js';
 import { documentHtml, quotationCss } from './quotationView.js';
@@ -97,6 +100,20 @@ type BrandAssets = {
   sans: string;
   gujarati?: string;
 };
+const assetPath = (name: string) =>
+  fileURLToPath(new URL('../assets/documents/' + name, import.meta.url));
+
+export const documentAssets = {
+  logo: assetPath('shree-capture-dark.png'),
+  serif: assetPath('cormorant-garamond-latin-600-normal.woff2'),
+  sans: assetPath('dm-sans-latin-400-normal.woff2'),
+  gujarati: assetPath('noto-sans-gujarati-gujarati-400-normal.woff2'),
+} satisfies BrandAssets;
+
+// Bump when the packaged renderer or branding intentionally changes. Stored
+// PDF metadata continues to identify the renderer that produced those bytes.
+export const documentRendererVersion = 'shree-chromium-1';
+
 const embed = async (path: string, type: string) =>
   'data:' + type + ';base64,' + (await readFile(path)).toString('base64');
 export async function quotationFontCss(paths: Omit<BrandAssets, 'logo'>) {
@@ -141,7 +158,12 @@ export function chromeQuotationRenderer(
       const fonts = await quotationFontCss(paths);
       const html = join(work, 'quote.html');
       const pdf = join(work, 'quote.pdf');
-      await writeFile(html, makeHtml(logo, fonts), { mode: 0o600 });
+      const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'">`;
+      const markup = makeHtml(logo, fonts).replace(
+        /<html[^>]*>(?:<head>)?/i,
+        (opening) => opening + policy,
+      );
+      await writeFile(html, markup, { mode: 0o600 });
       await run(
         executable,
         [
@@ -155,7 +177,18 @@ export function chromeQuotationRenderer(
           '--print-to-pdf=' + pdf,
           pathToFileURL(html).href,
         ],
-        { timeout: 35000, maxBuffer: 1024 * 1024 },
+        {
+          timeout: 35000,
+          maxBuffer: 1024 * 1024,
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME,
+            TMPDIR: tmpdir(),
+            XDG_CONFIG_HOME: work,
+            XDG_CACHE_HOME: work,
+            LANG: process.env.LANG || 'en_US.UTF-8',
+          },
+        },
       );
       const bytes = await readFile(pdf);
       validatePdf(bytes);
@@ -182,56 +215,123 @@ export function validatePdf(bytes: Buffer, digest?: string) {
   )
     throw new Error('Quotation artifact integrity check failed.');
 }
-export function localQuotationRuntime(): QuotationRuntime | undefined {
-  if (
-    process.env.STUDIO_QUOTATIONS_LOCAL !== 'true' ||
-    process.env.NODE_ENV === 'production'
-  )
-    return;
-  const {
-    QUOTATION_ORIGIN,
-    QUOTATION_STORAGE_DIR,
-    QUOTATION_CHROME,
-    QUOTATION_RENDERER_VERSION,
-    QUOTATION_LOGO,
-    QUOTATION_SERIF,
-    QUOTATION_SANS,
-    QUOTATION_GUJARATI,
-  } = process.env;
-  if (
-    !QUOTATION_ORIGIN ||
-    !QUOTATION_STORAGE_DIR ||
-    !QUOTATION_CHROME ||
-    !QUOTATION_RENDERER_VERSION ||
-    !QUOTATION_LOGO ||
-    !QUOTATION_SERIF ||
-    !QUOTATION_SANS
-  )
-    return;
-  const url = new URL(QUOTATION_ORIGIN);
-  if (
-    !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-    !['http:', 'https:'].includes(url.protocol)
-  )
-    throw new Error('The local quotation adapter requires a loopback origin.');
-  return {
-    origin: url.origin,
-    logoPath: QUOTATION_LOGO,
-    fonts: {
-      serif: QUOTATION_SERIF,
-      sans: QUOTATION_SANS,
-      gujarati: QUOTATION_GUJARATI,
-    },
-    storage: privateLocalStorage(QUOTATION_STORAGE_DIR),
-    renderer: chromeQuotationRenderer(
-      QUOTATION_CHROME,
-      QUOTATION_RENDERER_VERSION,
-      {
-        logo: QUOTATION_LOGO,
-        serif: QUOTATION_SERIF,
-        sans: QUOTATION_SANS,
-        gujarati: QUOTATION_GUJARATI,
-      },
+export async function findQuotationBrowser(override?: string) {
+  if (override) {
+    if (!isAbsolute(override))
+      throw new Error('QUOTATION_CHROME must be an absolute executable path.');
+    try {
+      await access(override, constants.X_OK);
+      return override;
+    } catch {
+      throw new Error('QUOTATION_CHROME is not executable.');
+    }
+  }
+  const installed =
+    process.platform === 'darwin'
+      ? [
+          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        ]
+      : [];
+  const commands = [
+    'chromium',
+    'chromium-browser',
+    'google-chrome-stable',
+    'google-chrome',
+  ];
+  const binDirs = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
+  for (const candidate of [
+    ...installed,
+    ...binDirs.flatMap((directory) =>
+      commands.map((command) => join(directory, command)),
     ),
+  ]) {
+    try {
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Continue to the next installed browser.
+    }
+  }
+}
+
+function within(directory: string, target: string) {
+  const path = relative(directory, target);
+  return (
+    path === '' ||
+    (!isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep))
+  );
+}
+
+export async function prepareQuotationRuntime({
+  origin,
+  production,
+  storageDirectory,
+  browserOverride,
+  publicDirectories = [],
+}: {
+  origin: string;
+  production: boolean;
+  storageDirectory?: string;
+  browserOverride?: string;
+  publicDirectories?: string[];
+}): Promise<QuotationRuntime | undefined> {
+  // Existing API deployments can leave the PDF runtime unconfigured. Production
+  // that enables it must deliberately supply a persistent disk path.
+  if (production && !storageDirectory) return;
+  const executable = await findQuotationBrowser(browserOverride);
+  if (!executable) {
+    if (production || storageDirectory)
+      throw new Error(
+        'Install Chromium or set QUOTATION_CHROME before enabling the quotation runtime.',
+      );
+    return;
+  }
+
+  const directory =
+    storageDirectory ??
+    fileURLToPath(new URL('../.local/quotation-artifacts/', import.meta.url));
+  if (!isAbsolute(directory))
+    throw new Error(
+      'QUOTATION_STORAGE_DIR must be an absolute private directory.',
+    );
+  if (!production) await mkdir(directory, { recursive: true, mode: 0o700 });
+  const resolvedDirectory = await realpath(directory);
+  for (const publicDirectory of publicDirectories) {
+    const resolvedPublic = await realpath(publicDirectory);
+    if (
+      within(resolvedPublic, resolvedDirectory) ||
+      within(resolvedDirectory, resolvedPublic)
+    )
+      throw new Error(
+        'QUOTATION_STORAGE_DIR must be separate from hosted public assets.',
+      );
+  }
+  // Verify the same filesystem operation used for immutable writes. Keep the
+  // probe outside the archive namespace so it cannot match a stored artifact.
+  const probe = await mkdtemp(join(resolvedDirectory, '.readiness-'));
+  try {
+    const input = join(probe, 'probe');
+    await writeFile(input, 'ok', { mode: 0o600 });
+    await link(input, join(probe, 'linked'));
+  } finally {
+    await rm(probe, { recursive: true, force: true });
+  }
+
+  const renderer = chromeQuotationRenderer(
+    executable,
+    documentRendererVersion,
+    documentAssets,
+  );
+  await renderer.renderDocument!(
+    (logo, fonts) =>
+      `<!doctype html><html><meta charset="utf-8"><style>${fonts}body{font-family:Studio,Gujarati}</style><body><img width="160" src="${logo}" alt="Shree Capture"><p>Document readiness · ગુજરાતી</p></body></html>`,
+  );
+  return {
+    origin,
+    logoPath: documentAssets.logo,
+    fonts: documentAssets,
+    storage: privateLocalStorage(resolvedDirectory),
+    renderer,
   };
 }

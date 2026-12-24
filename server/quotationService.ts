@@ -1,3 +1,4 @@
+import { isProduction } from './environment.js';
 import { deliveryRules } from './packageDelivery.js';
 import { errorDetails, serviceLog } from './serviceLog.js';
 import {
@@ -506,7 +507,7 @@ export function quotationService(
 
   async function issue(actor: Actor, input: IssueInput) {
     await allowed(actor);
-    if (process.env.NODE_ENV === 'production')
+    if (isProduction())
       return error(
         503,
         'Production issuance requires separate launch authorization.',

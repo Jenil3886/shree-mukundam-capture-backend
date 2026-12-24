@@ -73,6 +73,9 @@ Open `https://shree-capture-api.onrender.com/build-info.json` to verify the
 resolved Studio, backend, and portfolio commits in the served release. The build
 info and HTML are served with `no-store`. Content-hashed assets are immutable.
 
+For PDF-enabled releases, also follow the [PDF runtime deployment guide](DOCUMENT-RUNTIME.md)
+and validate the browser sandbox and persistent archive on isolated staging.
+
 **Existing API Web Service** (`shree-capture-api`):
 
 - Build Command: `npm ci --include=dev && npm run build && sh scripts/build-hosted-frontends.sh`

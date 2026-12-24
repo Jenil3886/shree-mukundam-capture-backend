@@ -1,3 +1,4 @@
+import { isProduction } from './environment.js';
 import { deliveryWording, drivePolicy } from './packageDelivery.js';
 import { covers, type Standard } from './estimateDefaults.js';
 import { createHash } from 'node:crypto';
@@ -183,10 +184,7 @@ export function prepareQuotation(
   const reject = (message: string): never => {
     throw new WorkspaceError(422, message);
   };
-  if (
-    process.env.NODE_ENV === 'production' &&
-    businessConfigurationReview(config).length
-  )
+  if (isProduction() && businessConfigurationReview(config).length)
     reject('Verified identity, terms and tax approval are required.');
   if (!config.approved) reject('Approve quotation settings before issuing.');
   const days =

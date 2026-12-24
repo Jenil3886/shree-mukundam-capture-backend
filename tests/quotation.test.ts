@@ -16,6 +16,7 @@ import {
 } from '../server/quotationContent.js';
 import {
   chromeQuotationRenderer,
+  documentAssets,
   privateLocalStorage,
   type QuotationRuntime,
 } from '../server/quotationArtifacts.js';
@@ -287,17 +288,7 @@ async function local(
   const temp = await mkdtemp(join(tmpdir(), 'shree-quotation-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const mail = new Map<string, string>();
-  const paths = {
-    logo: join(studio!, 'public/brand/shree-capture-dark.png'),
-    serif: join(
-      studio!,
-      'node_modules/@fontsource/cormorant-garamond/files/cormorant-garamond-latin-600-normal.woff2',
-    ),
-    sans: join(
-      studio!,
-      'node_modules/@fontsource/dm-sans/files/dm-sans-latin-400-normal.woff2',
-    ),
-  };
+  const paths = documentAssets;
   const storage = privateLocalStorage(temp);
   let instant = new Date('2026-12-17T10:00:00.000Z');
   const f = await fixture(t, join(studio!, 'dist'), (origin) => {

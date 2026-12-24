@@ -19,11 +19,20 @@ const { createApp } = await import(pathToFileURL(resolve('server/app.ts')));
 const { hashPassword } = await import(
   pathToFileURL(resolve('server/password.ts'))
 );
-const { STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS, AUTH_TEST_TLS_DIR } =
-  process.env;
-if (!STUDIO_TEST_CHROME || !AUTH_TEST_FRONTENDS || !AUTH_TEST_TLS_DIR)
+const {
+  STUDIO_TEST_CHROME,
+  AUTH_TEST_FRONTENDS,
+  AUTH_TEST_TLS_DIR,
+  IAM_TEST_MONGODB_URI,
+} = process.env;
+if (
+  !STUDIO_TEST_CHROME ||
+  !AUTH_TEST_FRONTENDS ||
+  !AUTH_TEST_TLS_DIR ||
+  !IAM_TEST_MONGODB_URI
+)
   throw new Error(
-    'Set STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS and AUTH_TEST_TLS_DIR. See AUTHENTICATION-ARCHITECTURE.md.',
+    'Set STUDIO_TEST_CHROME, AUTH_TEST_FRONTENDS, AUTH_TEST_TLS_DIR and IAM_TEST_MONGODB_URI. See AUTHENTICATION-ARCHITECTURE.md.',
   );
 const tls = {
   key: await readFile(resolve(AUTH_TEST_TLS_DIR, 'key.pem')),
@@ -35,9 +44,7 @@ server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const port = server.address().port;
 const host = 'https://studio.test:' + port;
-const client = new MongoClient(
-  'mongodb://127.0.0.1:27017/?directConnection=true',
-);
+const client = new MongoClient(IAM_TEST_MONGODB_URI);
 const db = client.db('iam_browser_' + randomUUID().replaceAll('-', ''));
 const email = 'hosted.owner@example.test';
 const password = 'Fixture-password-123!';
@@ -234,9 +241,7 @@ try {
   ]) {
     const response = await second.goto(host + path);
     assert.equal(response.status(), 200, path);
-    await second
-      .getByRole('heading', { name: title, exact: true })
-      .waitFor();
+    await second.getByRole('heading', { name: title, exact: true }).waitFor();
     if (path === '/settings') {
       await second
         .getByRole('link', { name: 'Studio Details', exact: true })

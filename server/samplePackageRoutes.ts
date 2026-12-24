@@ -1,3 +1,4 @@
+import { isProduction } from './environment.js';
 import { isDeepStrictEqual } from 'node:util';
 import { deliveryRules, migratedHandoff } from './packageDelivery.js';
 import { matchesCapability } from './catalogueCapability.js';
@@ -1670,7 +1671,7 @@ export async function samplePackageRoutes(
         ...publicPackagePage(row, row.categoryName!),
         token: row.token,
         quotationUrl:
-          process.env.NODE_ENV !== 'production' || publicUrl(siteOrigin)
+          !isProduction() || publicUrl(siteOrigin)
             ? sharing(row.token)
             : undefined,
         whatsapp: studio.whatsapp || row.contact?.whatsapp,

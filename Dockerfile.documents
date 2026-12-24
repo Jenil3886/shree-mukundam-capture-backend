@@ -1,0 +1,16 @@
+FROM node:24.24.0-bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium chromium-sandbox fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --include=dev
+COPY tsconfig.json ./
+COPY server/ server/
+COPY assets/documents/ assets/documents/
+COPY scripts/copy-document-assets.mjs scripts/
+RUN npm run build && npm prune --omit=dev
+USER node
+CMD ["npm", "start"]
