@@ -616,6 +616,7 @@ export async function createApp({
         'MongoNetworkTimeoutError',
         'MongoOperationTimeoutError',
         'MongoNotConnectedError',
+        'MongoWaitQueueTimeoutError',
         'WaitQueueTimeoutError',
       ].includes(error?.name) ||
       // Session read deadlines use a DOM TimeoutError from the Mongo driver.

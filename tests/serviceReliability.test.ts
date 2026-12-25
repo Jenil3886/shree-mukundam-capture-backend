@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MongoClient } from 'mongodb';
+import { Collection, MongoClient } from 'mongodb';
+import { fixture } from './crewFixture.js';
 
 const mongo = process.env.IAM_TEST_MONGODB_URI;
 const baseline = process.env.SHREE_RELIABILITY_BASELINE;
@@ -250,5 +251,35 @@ test(
     assert.equal((await exited)[0], 1);
     assert.match(logs, /quotation.check/);
     assert.doesNotMatch(logs, /"event":"service.ready"/);
+  },
+);
+
+test(
+  'photo reads distinguish MongoDB pool timeouts from internal failures',
+  { skip: !mongo },
+  async (t) => {
+    const { origin } = await fixture(t);
+    // An actual disconnect can also time out during server selection. Exercise
+    // the pool checkout path independently of platform-specific socket timing.
+    for (const [name, status] of [
+      ['MongoWaitQueueTimeoutError', 503],
+      ['Error', 500],
+    ] as const) {
+      const find = t.mock.method(Collection.prototype, 'find', () => {
+        throw Object.assign(new Error('private driver detail'), { name });
+      });
+      try {
+        const response = await fetch(origin + '/api/photos');
+        assert.equal(response.status, status);
+        assert.equal(
+          response.headers.get('retry-after'),
+          status === 503 ? '2' : null,
+        );
+        assert.ok(response.headers.get('x-request-id'));
+        assert.doesNotMatch(await response.text(), /private driver detail/);
+      } finally {
+        find.mock.restore();
+      }
+    }
   },
 );
