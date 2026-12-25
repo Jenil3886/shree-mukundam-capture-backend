@@ -3,6 +3,8 @@ import type { Filter } from 'mongodb';
 import type { StudioCollections, WorkspaceAuditEvent } from './database.js';
 
 const labels = new Map([
+  ['packages.export', ['Packages exported', 'Package export failed']],
+  ['packages.import', ['Packages imported', 'Package import failed']],
   [
     'backup.policy',
     ['Backup protection updated', 'Backup protection update failed'],

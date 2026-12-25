@@ -1,3 +1,4 @@
+import { packageTransferRoutes } from './packageTransfer.js';
 import { isProduction } from './environment.js';
 import { isDeepStrictEqual } from 'node:util';
 import { deliveryRules, migratedHandoff } from './packageDelivery.js';
@@ -6,7 +7,12 @@ import { estimateDefaults } from './estimateDefaults.js';
 import { studioCollections } from './database.js';
 import { randomUUID } from 'node:crypto';
 import { Router, type ErrorRequestHandler, type Response } from 'express';
-import { MongoServerError, type ClientSession, type Db } from 'mongodb';
+import {
+  MongoServerError,
+  type ClientSession,
+  type Db,
+  type Filter,
+} from 'mongodb';
 import { z } from 'zod';
 import { type QuotationRuntime, validatePdf } from './quotationArtifacts.js';
 import { checksum, defaultConfiguration } from './quotationContent.js';
@@ -33,6 +39,7 @@ import {
   websiteVersion,
   type Contact,
   type PackageVersion,
+  type PackageHead,
   type PackageQuotationDefaults,
 } from './samplePackageModel.js';
 import {
@@ -515,6 +522,7 @@ export async function samplePackageRoutes(
       throw new WorkspaceError(403, 'Estimate access is required.');
     next();
   });
+  staff.use('/transfer', await packageTransferRoutes(db));
   staff.get('/', async (req, res) => {
     const categoryId =
       req.query.category === undefined
@@ -530,31 +538,35 @@ export async function samplePackageRoutes(
       z.coerce.number().int().min(1).max(10000),
       req.query.page ?? 1,
     );
-    const [groups, rows, studio] = await Promise.all([
+    const filter: Filter<PackageHead> = {
+      archived: status === 'archived',
+      ...(status === 'draft' && {
+        $or: [
+          { current: { $exists: false } },
+          { $expr: { $ne: ['$version', '$current'] } },
+        ],
+      }),
+      ...(status === 'published' && { current: { $exists: true } }),
+      ...(categoryId && { categoryId }),
+      ...(q && {
+        name: {
+          $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+          $options: 'i',
+        },
+      }),
+    };
+    const [groups, rows, studio, matchingRows] = await Promise.all([
       packageCategories.find().sort({ order: 1, name: 1 }).toArray(),
       packageHeads
-        .find({
-          archived: status === 'archived',
-          ...(status === 'draft' && {
-            $or: [
-              { current: { $exists: false } },
-              { $expr: { $ne: ['$version', '$current'] } },
-            ],
-          }),
-          ...(status === 'published' && { current: { $exists: true } }),
-          ...(categoryId && { categoryId }),
-          ...(q && {
-            name: {
-              $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-              $options: 'i',
-            },
-          }),
-        })
+        .find(filter)
         .sort({ order: 1, name: 1, _id: 1 })
         .skip((page - 1) * 40)
         .limit(41)
         .toArray(),
       contact(),
+      res.locals.workspaceActor.role === 'owner'
+        ? packageHeads.find(filter, { projection: { _id: 1 } }).toArray()
+        : undefined,
     ]);
     const visibleRows = rows.slice(0, 40);
     const scopes = await packageVersions
@@ -577,6 +589,7 @@ export async function samplePackageRoutes(
         link: categoryLink(_id),
       })),
       suggestedCategories: categories,
+      ...(matchingRows && { matchingIds: matchingRows.map((row) => row._id) }),
       whatsapp: studio.whatsapp,
       pdf: !!render,
       conversionEnabled: structuredEnabled(),
